@@ -498,7 +498,6 @@ class StudyView(QWidget):
             self.update_card_display()
         else:
             self.card_widget.set_data("No Cards", "No cards matching the filter.", False)
-            self.progress_label.setText("No cards match criteria.")
             self.btn_prev.setEnabled(False)
             self.btn_next.setEnabled(False)
 
