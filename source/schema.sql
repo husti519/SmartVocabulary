@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS public.cards (
     definition TEXT,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-    starred BOOLEAN DEFAULT FALSE
+    starred BOOLEAN DEFAULT FALSE,
+    position INTEGER NOT NULL DEFAULT 0
 );
 
 -- Enable Row Level Security (RLS)

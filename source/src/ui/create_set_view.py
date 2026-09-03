@@ -24,14 +24,12 @@ class SaveSetWorker(QThread):
         try:
             if self.edit_set_id:
                 self.db.update_card_set(self.edit_set_id, self.title, self.description)
-                self.db.delete_all_cards_in_set(self.edit_set_id)
                 set_id = self.edit_set_id
+                self.db.sync_cards(set_id, self.cards_data)
             else:
                 res = self.db.create_card_set(self.title, self.description)
                 set_id = res[0]['id']
-            
-            final_cards = [{"user_id": self.db.user.id, "cardset_id": set_id, "word": c["word"], "definition": c["definition"]} for c in self.cards_data]
-            self.db.client.table("cards").insert(final_cards).execute()
+                self.db.insert_cards(set_id, self.cards_data)
             
             # Fetch full set data for navigation
             updated_set_res = self.db.client.table("card_sets").select("*").eq("id", set_id).execute()
@@ -79,8 +77,9 @@ class CardInputRow(QFrame):
     tab_reached_end = Signal(object)
     autofill_status_changed = Signal(bool)
 
-    def __init__(self, parent=None):
+    def __init__(self, card_id=None, parent=None):
         super().__init__(parent)
+        self.card_id = card_id
         self.setup_ui()
 
     def setup_ui(self):
@@ -219,7 +218,11 @@ class CardInputRow(QFrame):
 
     def get_data(self):
         word, definition = self.word_input.toPlainText().strip(), self.def_input.toPlainText().strip()
-        return {"word": word, "definition": definition} if word and definition else None
+        return {
+            "id": self.card_id,
+            "word": word,
+            "definition": definition
+        } if word and definition else None
 
 class CreateSetView(QWidget):
     cancel_requested = Signal()
@@ -554,8 +557,8 @@ class CreateSetView(QWidget):
         new_row = self.add_row()
         QTimer.singleShot(10, lambda: self.scroll_area.ensureWidgetVisible(new_row))
 
-    def add_row(self):
-        row = CardInputRow()
+    def add_row(self, card_id=None):
+        row = CardInputRow(card_id=card_id)
         row.num_label.setText(str(len(self.rows) + 1))
         row.delete_requested.connect(self.remove_row)
         row.tab_reached_end.connect(self.handle_row_tab_out)
@@ -676,7 +679,7 @@ class CreateSetView(QWidget):
         cards = self.db.get_cards(self.edit_set_id)
         if cards:
             for card in cards:
-                row = self.add_row()
+                row = self.add_row(card_id=card.get('id'))
                 row.word_input.setPlainText(card.get('word', ''))
                 row.def_input.setPlainText(card.get('definition', ''))
         else:

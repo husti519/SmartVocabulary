@@ -208,21 +208,100 @@ class SupabaseManager:
     # --- Cards ---
     def get_cards(self, cardset_id):
         if not self.client: return []
-        # Explicitly order by created_at and id to maintain original insertion/CSV order
+        # Position is the user-visible order; id makes ties deterministic.
         response = self.client.table("cards")\
             .select("*")\
             .eq("cardset_id", cardset_id)\
-            .order("created_at", desc=False)\
+            .order("position", desc=False)\
+            .order("id", desc=False)\
             .execute()
         return response.data
 
-    def add_card(self, cardset_id, word, definition, is_oxford=False):
+    def insert_cards(self, cardset_id, cards):
+        """Inserts cards in their supplied order."""
+        if not self.client or not self.user or not cards: return []
+        data = [
+            {
+                "user_id": self.user.id,
+                "cardset_id": cardset_id,
+                "word": card["word"],
+                "definition": card["definition"],
+                "position": position
+            }
+            for position, card in enumerate(cards)
+        ]
+        response = self.client.table("cards").insert(data).execute()
+        return response.data
+
+    def sync_cards(self, cardset_id, cards):
+        """Synchronizes edited cards without replacing existing card records."""
         if not self.client or not self.user: return None
+
+        existing_response = self.client.table("cards")\
+            .select("id")\
+            .eq("cardset_id", cardset_id)\
+            .eq("user_id", self.user.id)\
+            .execute()
+        existing_ids = {card["id"] for card in existing_response.data}
+        retained_ids = set()
+        new_cards = []
+
+        for position, card in enumerate(cards):
+            card_id = card.get("id")
+            if card_id:
+                if card_id not in existing_ids:
+                    raise ValueError(f"Card {card_id} no longer exists in this study set.")
+                self.client.table("cards")\
+                    .update({
+                        "word": card["word"],
+                        "definition": card["definition"],
+                        "position": position
+                    })\
+                    .eq("id", card_id)\
+                    .eq("cardset_id", cardset_id)\
+                    .eq("user_id", self.user.id)\
+                    .execute()
+                retained_ids.add(card_id)
+            else:
+                new_cards.append({
+                    "user_id": self.user.id,
+                    "cardset_id": cardset_id,
+                    "word": card["word"],
+                    "definition": card["definition"],
+                    "position": position
+                })
+
+        if new_cards:
+            self.client.table("cards").insert(new_cards).execute()
+
+        deleted_ids = list(existing_ids - retained_ids)
+        if deleted_ids:
+            self.client.table("cards")\
+                .delete()\
+                .eq("cardset_id", cardset_id)\
+                .eq("user_id", self.user.id)\
+                .in_("id", deleted_ids)\
+                .execute()
+
+        return True
+
+    def add_card(self, cardset_id, word, definition, is_oxford=False, position=None):
+        if not self.client or not self.user: return None
+        if position is None:
+            last_card_response = self.client.table("cards")\
+                .select("position")\
+                .eq("cardset_id", cardset_id)\
+                .order("position", desc=True)\
+                .limit(1)\
+                .execute()
+            last_cards = last_card_response.data
+            position = last_cards[0]["position"] + 1 if last_cards else 0
         data = {
             "user_id": self.user.id,
             "cardset_id": cardset_id,
             "word": word,
-            "definition": definition
+            "definition": definition,
+            "position": position
         }
         response = self.client.table("cards").insert(data).execute()
         return response.data
@@ -304,12 +383,13 @@ class SupabaseManager:
             
             # 3. Batch Insert Cards
             cards_to_insert = []
-            for card in parsed_cards:
+            for position, card in enumerate(parsed_cards):
                 cards_to_insert.append({
                     "user_id": self.user.id,
                     "cardset_id": new_set_id,
                     "word": card["word"],
-                    "definition": card["definition"]
+                    "definition": card["definition"],
+                    "position": position
                 })
             
             if cards_to_insert:
