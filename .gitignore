@@ -1,1 +1,26 @@
-SmartVoca_log/app.log
+# 로그
+SmartVoca_log/
+
+# tts 생성 폴더
+source/tts/
+
+# 파이썬 캐시
+source/__pycache__/
+source/*.pyc
+
+# 가상 환경
+source/.venv/
+
+# VS Code 환경
+source/.vscode
+
+# AI 에이전트 관련
+source/.agents
+source/SESSION_NOTES.md
+
+# 환경설정 파일
+source/.smart_voca_config.json
+
+#pyinstaller 생성 폴더
+dist/
+build/

@@ -5,9 +5,10 @@ from PySide6.QtGui import QMovie
 from ...utils.path_utils import get_resource_path
 
 class LoadingDialog(QDialog):
-    def __init__(self, base_message="Processing", parent=None):
+    def __init__(self, base_message="Processing", parent=None, *, dismissible=True):
         super().__init__(parent)
         self.base_message = base_message
+        self.dismissible = dismissible
         
         self.setWindowTitle("Please Wait")
         self.setFixedSize(250, 150)
@@ -41,3 +42,7 @@ class LoadingDialog(QDialog):
         self.label.setAlignment(Qt.AlignCenter)
         self.label.setStyleSheet("font-size: 14px; font-weight: bold; color: #2c3e50;")
         layout.addWidget(self.label, 0, Qt.AlignCenter)
+
+    def reject(self):
+        if self.dismissible:
+            super().reject()

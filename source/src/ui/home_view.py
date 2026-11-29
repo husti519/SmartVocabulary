@@ -1,32 +1,48 @@
+import os
+from threading import Event
+from time import monotonic
+
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
                              QPushButton, QLineEdit, QScrollArea, QGridLayout, QFileDialog, QInputDialog, QGraphicsDropShadowEffect)
 from PySide6.QtCore import Qt, Signal, QThread
 from PySide6.QtGui import QColor
 from ..backend.supabase_client import SupabaseManager
 from .components.set_card import SetCardWidget
-import os
 
-class BatchImportWorker(QThread):
-    progress = Signal(int, str) # current index, file name
-    finished = Signal(list) # list of results
+class CsvImportWorker(QThread):
+    progress = Signal(int, str)
 
-    def __init__(self, db, file_paths):
-        super().__init__()
+    def __init__(self, db, files, parent=None):
+        super().__init__(parent)
         self.db = db
-        self.file_paths = file_paths
+        self.files = files
+        self.results = []
+        self.sets_snapshot = None
+        self.refresh_error = False
+        self.closing = Event()
+
+    def stop_for_close(self):
+        self.closing.set()
+        self.requestInterruption()
 
     def run(self):
-        results = []
-        for i, path in enumerate(self.file_paths):
+        for i, (path, title) in enumerate(self.files):
+            if self.closing.is_set() or self.isInterruptionRequested():
+                break
             file_name = os.path.basename(path)
             self.progress.emit(i, file_name)
-            
-            # Use file name (without extension) as set title for batch import
-            title = os.path.splitext(file_name)[0]
-            res = self.db.import_from_csv(path, custom_title=title)
-            results.append({"file": file_name, "result": res})
-            
-        self.finished.emit(results)
+            try:
+                result = self.db.import_from_csv(path, custom_title=title)
+            except Exception as exc:
+                result = {"error": str(exc)}
+            self.results.append({"file": file_name, "result": result})
+
+        if not self.closing.is_set() and any("success" in entry["result"] for entry in self.results):
+            started_at = monotonic()
+            try:
+                self.sets_snapshot = self.db.get_card_sets(), started_at
+            except Exception:
+                self.refresh_error = True
 
 class HomeView(QWidget):
     request_my_sets = Signal()
@@ -44,6 +60,7 @@ class HomeView(QWidget):
         self._columns = 3
         self._recent_data = []
         self._all_sets_data = []
+        self.sets_refresh_time = 0
         self.setup_ui()
 
     def setup_ui(self):
@@ -157,7 +174,14 @@ class HomeView(QWidget):
     def refresh_data(self):
         if not self.db.user: return
         self._recent_data = self.db.get_recent_card_sets(limit=10) # Get more to fill rows
-        self._all_sets_data = self.db.get_card_sets()
+        started_at = monotonic()
+        self.update_set_list(self.db.get_card_sets(), started_at)
+
+    def update_set_list(self, sets, started_at):
+        if started_at < self.sets_refresh_time:
+            return
+        self.sets_refresh_time = started_at
+        self._all_sets_data = sets
         self.rebuild_sections()
 
     def rebuild_sections(self):

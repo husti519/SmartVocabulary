@@ -215,10 +215,11 @@ class CardWidget(QFrame):
         self.setStyleSheet("QFrame#MainCard { background-color: #FDFDFD; border: 1px solid #3498db; border-radius: 24px; }")
 
 class StudyView(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, tts=None):
         super().__init__(parent)
         self.db = SupabaseManager()
-        self.tts = TTSManager()
+        self.tts = tts if tts is not None else TTSManager(self)
+        self.displayed_card = None
         self.original_cards = []
         self.cards = []
         self.current_index = 0
@@ -475,6 +476,7 @@ class StudyView(QWidget):
         self.main_v_layout.addLayout(controls_layout)
 
     def load_cards(self, cards):
+        self.tts.stop()
         self.original_cards = list(cards)
         self.apply_filters()
         self.setFocus()
@@ -500,6 +502,7 @@ class StudyView(QWidget):
             self.card_widget.set_data("No Cards", "No cards matching the filter.", False)
             self.btn_prev.setEnabled(False)
             self.btn_next.setEnabled(False)
+            self.update_card_display()
 
     def toggle_star_filter(self, checked):
         self.starred_only = checked
@@ -533,12 +536,15 @@ class StudyView(QWidget):
         self.setFocus()
 
     def update_card_display(self):
+        card_data = self.cards[self.current_index] if self.cards else None
+        if card_data is not self.displayed_card:
+            self.tts.stop()
+            self.displayed_card = card_data
         if not self.cards: 
             self.progress_input.setText("0")
             self.total_label.setText("of 0")
             return
             
-        card_data = self.cards[self.current_index]
         self.card_widget.set_data(card_data['word'], card_data['definition'], card_data.get('starred', False))
         
         # Update interactive progress input
@@ -631,6 +637,10 @@ class StudyView(QWidget):
         word = self.cards[self.current_index]['word']
         self.tts.speak(word)
         self.setFocus()
+
+    def hideEvent(self, event):
+        self.tts.stop()
+        super().hideEvent(event)
 
     def keyPressEvent(self, event):
         key = event.key()

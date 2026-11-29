@@ -1,17 +1,28 @@
-import os
-import json
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
                              QLineEdit, QPushButton, QMessageBox, QFrame, QCheckBox,
-                             QDialog, QFormLayout, QDialogButtonBox, QApplication)
+                             QDialog, QFormLayout, QDialogButtonBox)
 from PySide6.QtCore import Qt, Signal, QThread, QTimer
 from PySide6.QtGui import QMovie
 from ..backend.supabase_client import SupabaseManager
 from ..utils.config_manager import ConfigManager
 from .components.loading_dialog import LoadingDialog
 
+
+class SupabaseConnectionWorker(QThread):
+    def __init__(self, url, key, parent=None):
+        super().__init__(parent)
+        self.url = url
+        self.key = key
+        self.result = {"success": False, "error": "Supabase 연결을 확인할 수 없습니다."}
+
+    def run(self):
+        self.result = SupabaseManager.test_connection(self.url, self.key)
+
+
 class SupabaseConfigDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.connection_worker = None
         self.setWindowTitle("Supabase Configuration")
         self.setFixedWidth(450)
         
@@ -45,41 +56,52 @@ class SupabaseConfigDialog(QDialog):
         form.addRow("Project URL:", self.url_input)
         form.addRow("Publishable Key:", self.key_input)
         layout.addLayout(form)
-        
+
+        self.connection_status = QLabel("Supabase에 연결하는 중입니다…")
+        self.connection_status.hide()
+        layout.addWidget(self.connection_status)
+
         self.buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         self.buttons.accepted.connect(self.validate)
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
 
     def validate(self):
-        url = self.url_input.text().strip()
-        key = self.key_input.text().strip()
+        if self.connection_worker is not None:
+            return
+        url, key = self.get_config()
         if not url or not key:
             QMessageBox.warning(self, "입력 오류", "URL과 Key를 모두 입력해주세요.")
             return
-        if not url.startswith("https"):
-            QMessageBox.warning(self, "형식 오류", "올바른 URL 형식이 아닙니다. (https://...로 시작해야 합니다.)")
-            return
 
-        # 실제 연결 테스트 수행
-        self.buttons.setEnabled(False) # 테스트 중 버튼 비활성화
-        QApplication.setOverrideCursor(Qt.WaitCursor)
+        self.set_checking_connection(True)
+        self.connection_worker = SupabaseConnectionWorker(url, key, self)
+        self.connection_worker.finished.connect(self.on_connection_checked)
+        self.connection_worker.start()
 
-        try:
-            res = SupabaseManager.test_connection(url, key)
-            if res.get("success"):
-                QApplication.restoreOverrideCursor()
-                self.accept()
-            else:
-                QApplication.restoreOverrideCursor()
-                error_msg = res.get("error", "알 수 없는 오류가 발생했습니다.")
-                QMessageBox.critical(self, "연결 실패", f"Supabase 연결에 실패했습니다.\n\n오류 내용:\n{error_msg}")
-        finally:
-            QApplication.restoreOverrideCursor()
-            self.buttons.setEnabled(True)
+    def set_checking_connection(self, checking):
+        self.url_input.setEnabled(not checking)
+        self.key_input.setEnabled(not checking)
+        self.buttons.setEnabled(not checking)
+        self.connection_status.setVisible(checking)
+
+    def on_connection_checked(self):
+        worker = self.connection_worker
+        self.connection_worker = None
+        self.set_checking_connection(False)
+        result = worker.result
+        worker.deleteLater()
+        if result["success"]:
+            self.accept()
+        else:
+            QMessageBox.critical(self, "연결 실패", result["error"])
+
+    def reject(self):
+        if self.connection_worker is None:
+            super().reject()
 
     def get_config(self):
-        return self.url_input.text().strip(), self.key_input.text().strip()
+        return self.url_input.text().strip().rstrip("/"), self.key_input.text().strip()
 
 class LoginWorker(QThread):
     finished = Signal(object)
@@ -342,37 +364,26 @@ class LoginView(QWidget):
             self.password_input.setFocus()
 
     def load_remembered_email(self):
-        if os.path.exists(ConfigManager.CONFIG_FILE):
-            try:
-                with open(ConfigManager.CONFIG_FILE, 'r') as f:
-                    config = json.load(f)
-                    email = config.get("remembered_email", "")
-                    if email:
-                        self.email_input.setText(email)
-                        self.remember_checkbox.setChecked(True)
-            except Exception:
-                pass
+        email = ConfigManager.get_remembered_email()
+        self.email_input.setText(email)
+        self.remember_checkbox.setChecked(bool(email))
 
     def save_remembered_email(self):
         email = self.email_input.text() if self.remember_checkbox.isChecked() else ""
-        try:
-            config = {}
-            if os.path.exists(ConfigManager.CONFIG_FILE):
-                with open(ConfigManager.CONFIG_FILE, 'r') as f:
-                    config = json.load(f)
-            
-            config["remembered_email"] = email
-            with open(ConfigManager.CONFIG_FILE, 'w') as f:
-                json.dump(config, f)
-        except Exception:
-            pass
+        ConfigManager.save_remembered_email(email)
 
     def open_settings(self):
         dialog = SupabaseConfigDialog(self)
         if dialog.exec():
             url, key = dialog.get_config()
-            self.db.update_config(url, key)
-            QMessageBox.information(self, "Success", "Supabase configuration updated!")
+            try:
+                saved = self.db.update_config(url, key)
+            except Exception:
+                saved = False
+            if saved:
+                QMessageBox.information(self, "Success", "Supabase configuration updated!")
+            else:
+                QMessageBox.critical(self, "저장 실패", "Supabase 설정을 저장할 수 없습니다.")
 
     def handle_forgot_password(self):
         from PySide6.QtWidgets import QInputDialog, QLineEdit

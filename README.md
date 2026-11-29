@@ -83,7 +83,7 @@ Smart Vocabulary에서 영단어를 입력하면 단어 뜻, 예문, 발음기�
 
 어떤 것을 선택하든 이 프로그램은 입력받은 API Key를 프로그램 메모리 내에서만 사용하며 외부로 전송하지 않습니다. 악의적인 제3자가 본 코드를 변조하여 배포하는 사칭 버전에 주의하시기 바라며, 반드시 본 공식 GitHub 저장소의 소스 코드를 직접 실행하거나 공식 배포하는 실행 파일의 SHA256 해시값을 확인하여 무결성을 검증하세요.
 
-**해시값 검증 방법**  
+**해시값 검증 방법 (Windows Power Shell)**  
   ```bash
   Get-FileHash ./bin/SmartVocabulary.exe -Algorithm SHA256
   ```  

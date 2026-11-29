@@ -1,8 +1,16 @@
 import os
+
+import httpx
+from postgrest.exceptions import APIError
 from supabase import create_client, Client
 from supabase_auth.errors import AuthError
 from ..utils.config_manager import ConfigManager
 from ..utils.logger import log_exception
+
+
+class EditConflictError(Exception):
+    """The study set changed after the editor loaded it."""
+
 
 class SupabaseManager:
     _instance = None
@@ -25,22 +33,52 @@ class SupabaseManager:
 
     def update_config(self, url, key):
         """Updates the internal client and saves credentials to the config file."""
-        ConfigManager.save_supabase_config(url, key)
-        self.client = create_client(url, key)
+        client = create_client(url, key)
+        if not ConfigManager.save_supabase_config(url, key):
+            return False
+        self.client = client
+        self.user = None
         return True
 
     @staticmethod
     def test_connection(url, key):
-        """Tests if the provided URL and Key can establish a connection to Supabase."""
+        """Verify the project URL and API key against the Supabase Auth service."""
+        url = url.strip().rstrip("/")
+        key = key.strip()
         try:
-            # Create a temporary client to test credentials
-            temp_client: Client = create_client(url, key)
-            # Perform a simple metadata query to verify the key
-            # Fetching settings is a lightweight way to check if the connection is active
-            temp_client.auth.get_session()
+            project_url = httpx.URL(url)
+        except httpx.InvalidURL:
+            return {"success": False, "error": "올바른 Supabase 프로젝트 URL을 입력해 주세요."}
+        if (project_url.scheme != "https" or not project_url.host or project_url.userinfo
+                or "?" in url or "#" in url):
+            return {"success": False, "error": "올바른 Supabase 프로젝트 HTTPS 주소를 입력해 주세요."}
+        if not key or not key.isascii() or not key.isprintable() or " " in key:
+            return {"success": False, "error": "올바른 Supabase API 키를 입력해 주세요."}
+
+        try:
+            response = httpx.get(
+                f"{url}/auth/v1/settings",
+                headers={"apikey": key},
+                timeout=5.0,
+                follow_redirects=False,
+            )
+        except httpx.TimeoutException:
+            return {"success": False, "error": "Supabase 서버의 응답 시간이 초과됐습니다."}
+        except httpx.RequestError:
+            return {"success": False, "error": "Supabase 서버에 연결할 수 없습니다. 주소와 네트워크를 확인해 주세요."}
+
+        if response.status_code in (401, 403):
+            return {"success": False, "error": "Supabase에서 API 키를 거부했습니다. 프로젝트 주소와 키를 확인해 주세요."}
+        if response.status_code != 200:
+            return {"success": False, "error": f"Supabase 연결 확인에 실패했습니다 (HTTP {response.status_code})."}
+
+        try:
+            settings = response.json()
+        except ValueError:
+            settings = None
+        if isinstance(settings, dict) and isinstance(settings.get("external"), dict):
             return {"success": True}
-        except Exception as e:
-            return {"success": False, "error": str(e)}
+        return {"success": False, "error": "Supabase Auth 설정 응답을 확인할 수 없습니다. 프로젝트 주소를 확인해 주세요."}
 
     # --- Authentication ---
     def sign_up(self, email, password, username):
@@ -164,6 +202,30 @@ class SupabaseManager:
         response = self.client.table("card_sets").insert(data).execute()
         return response.data
 
+    def get_card_set_for_edit(self, set_id):
+        """Read the metadata, version and ordered cards from one database snapshot."""
+        snapshot = self.client.rpc("get_card_set_for_edit", {"p_set_id": set_id}).execute().data
+        if not snapshot:
+            raise LookupError("This study set is no longer available.")
+        return snapshot
+
+    def save_card_set(self, set_id, expected_version, title, description, cards, deleted_ids):
+        """Save the set and its cards together in one database transaction."""
+        params = {
+            "p_set_id": set_id,
+            "p_expected_version": expected_version,
+            "p_title": title,
+            "p_description": description,
+            "p_cards": cards,
+            "p_deleted_ids": deleted_ids,
+        }
+        try:
+            return self.client.rpc("save_card_set", params).execute().data
+        except APIError as exc:
+            if exc.code == "PT409":
+                raise EditConflictError(exc.message) from exc
+            raise
+
     def delete_card_set(self, set_id):
         if not self.client: return None
         response = self.client.table("card_sets").delete().eq("id", set_id).execute()
@@ -233,58 +295,6 @@ class SupabaseManager:
         response = self.client.table("cards").insert(data).execute()
         return response.data
 
-    def sync_cards(self, cardset_id, cards):
-        """Synchronizes edited cards without replacing existing card records."""
-        if not self.client or not self.user: return None
-
-        existing_response = self.client.table("cards")\
-            .select("id")\
-            .eq("cardset_id", cardset_id)\
-            .eq("user_id", self.user.id)\
-            .execute()
-        existing_ids = {card["id"] for card in existing_response.data}
-        retained_ids = set()
-        new_cards = []
-
-        for position, card in enumerate(cards):
-            card_id = card.get("id")
-            if card_id:
-                if card_id not in existing_ids:
-                    raise ValueError(f"Card {card_id} no longer exists in this study set.")
-                self.client.table("cards")\
-                    .update({
-                        "word": card["word"],
-                        "definition": card["definition"],
-                        "position": position
-                    })\
-                    .eq("id", card_id)\
-                    .eq("cardset_id", cardset_id)\
-                    .eq("user_id", self.user.id)\
-                    .execute()
-                retained_ids.add(card_id)
-            else:
-                new_cards.append({
-                    "user_id": self.user.id,
-                    "cardset_id": cardset_id,
-                    "word": card["word"],
-                    "definition": card["definition"],
-                    "position": position
-                })
-
-        if new_cards:
-            self.client.table("cards").insert(new_cards).execute()
-
-        deleted_ids = list(existing_ids - retained_ids)
-        if deleted_ids:
-            self.client.table("cards")\
-                .delete()\
-                .eq("cardset_id", cardset_id)\
-                .eq("user_id", self.user.id)\
-                .in_("id", deleted_ids)\
-                .execute()
-
-        return True
-
     def add_card(self, cardset_id, word, definition, is_oxford=False, position=None):
         if not self.client or not self.user: return None
         if position is None:
@@ -314,12 +324,14 @@ class SupabaseManager:
 
     def search_words(self, query):
         """Searches for words matching the query and returns them with their card sets."""
-        if not self.client or not self.user: return []
+        client, user = self.client, getattr(self, "user", None)
+        if not client or not user: return []
         # Join with card_sets to get title
-        response = self.client.table("cards")\
+        response = client.table("cards")\
             .select("*, card_sets(id, title)")\
-            .eq("user_id", self.user.id)\
+            .eq("user_id", user.id)\
             .ilike("word", f"%{query}%")\
+            .retry(False)\
             .execute()
         return response.data
 
@@ -353,57 +365,23 @@ class SupabaseManager:
     def import_from_csv(self, file_path, custom_title=None):
         """Parses a CSV file and inserts a new card set and its cards into Supabase."""
         from ..utils.csv_parser import SmartCSVParser
-        import os
-        
+
         if not self.client or not self.user: return {"error": "Not authenticated"}
 
         file_name = os.path.basename(file_path)
         set_title = custom_title if custom_title else os.path.splitext(file_name)[0]
         
         try:
-            # 1. Parse and Prepare Cards using SmartCSVParser
             parser = SmartCSVParser()
             parsed_cards = parser.import_csv(file_path)
-            
             if not parsed_cards:
                 return {"error": "No valid cards found in the CSV file"}
 
-            # 2. Create the Card Set
-            set_data = {
-                "user_id": self.user.id,
-                "title": set_title,
-                "description": f"Imported from {file_name}"
-            }
-            # Handle potential duplicate title error
-            set_response = self.client.table("card_sets").insert(set_data).execute()
-            if not set_response.data:
-                return {"error": "Failed to create card set (it might already exist)"}
-            
-            new_set_id = set_response.data[0]['id']
-            
-            # 3. Batch Insert Cards
-            cards_to_insert = []
-            for position, card in enumerate(parsed_cards):
-                cards_to_insert.append({
-                    "user_id": self.user.id,
-                    "cardset_id": new_set_id,
-                    "word": card["word"],
-                    "definition": card["definition"],
-                    "position": position
-                })
-            
-            if cards_to_insert:
-                # Supabase handles batch inserts if you pass a list of dicts
-                # Note: Insert in chunks if the list is extremely large (e.g., > 1000)
-                chunk_size = 500
-                for i in range(0, len(cards_to_insert), chunk_size):
-                    chunk = cards_to_insert[i:i + chunk_size]
-                    self.client.table("cards").insert(chunk).execute()
-                
-                return {"success": True, "set_id": new_set_id, "count": len(cards_to_insert)}
-            
-            return {"success": True, "set_id": new_set_id, "count": 0}
-
+            saved_set = self.save_card_set(
+                None, None, set_title, f"Imported from {file_name}", parsed_cards, []
+            )
+            return {"success": True, "set_id": saved_set["id"], "count": len(parsed_cards)}
+        except (httpx.TimeoutException, httpx.NetworkError):
+            return {"error": "Supabase did not confirm the import. Check My Sets before retrying."}
         except Exception as e:
-            # Revert set creation if something goes wrong? (Supabase doesn't have transactions across table calls easily)
             return {"error": str(e)}

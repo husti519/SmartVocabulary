@@ -1,42 +1,32 @@
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QMessageBox, 
-                             QPushButton, QFrame, QLineEdit, QScrollArea, QTextEdit, QSizePolicy, QCheckBox)
+from uuid import uuid4
+
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QMessageBox,
+                             QPushButton, QFrame, QLineEdit, QScrollArea, QTextEdit, QSizePolicy,
+                             QCheckBox, QDialog, QDialogButtonBox, QPlainTextEdit)
 from PySide6.QtCore import Qt, Signal, QTimer, QThread, QPropertyAnimation, QEasingCurve, QEvent
 from PySide6.QtGui import QKeySequence, QShortcut, QTextCursor
-from ..backend.supabase_client import SupabaseManager
+from ..backend.supabase_client import EditConflictError, SupabaseManager
 from ..backend.crawler import GeminiWorker
 from ..utils.logger import log_exception
+from ..utils.set_edit_merge import MergeCancelled, merge_editor_draft
 from .components.focus_button import FocusButton
 from .components.loading_dialog import LoadingDialog
 
 class SaveSetWorker(QThread):
-    finished = Signal(dict)
+    saved = Signal(dict)
+    conflict = Signal()
     error = Signal(str)
 
-    def __init__(self, db, edit_set_id, title, description, cards_data):
-        super().__init__()
+    def __init__(self, db, save_args, parent=None):
+        super().__init__(parent)
         self.db = db
-        self.edit_set_id = edit_set_id
-        self.title = title
-        self.description = description
-        self.cards_data = cards_data
+        self.save_args = save_args
 
     def run(self):
         try:
-            if self.edit_set_id:
-                self.db.update_card_set(self.edit_set_id, self.title, self.description)
-                set_id = self.edit_set_id
-                self.db.sync_cards(set_id, self.cards_data)
-            else:
-                res = self.db.create_card_set(self.title, self.description)
-                set_id = res[0]['id']
-                self.db.insert_cards(set_id, self.cards_data)
-            
-            # Fetch full set data for navigation
-            updated_set_res = self.db.client.table("card_sets").select("*").eq("id", set_id).execute()
-            if updated_set_res.data:
-                self.finished.emit(updated_set_res.data[0])
-            else:
-                self.finished.emit({"id": set_id, "title": self.title})
+            self.saved.emit(self.db.save_card_set(**self.save_args))
+        except EditConflictError:
+            self.conflict.emit()
         except Exception as e:
             self.error.emit(str(e))
 
@@ -77,9 +67,10 @@ class CardInputRow(QFrame):
     tab_reached_end = Signal(object)
     autofill_status_changed = Signal(bool)
 
-    def __init__(self, card_id=None, parent=None):
+    def __init__(self, card_id=None, parent=None, *, new_id=None):
         super().__init__(parent)
         self.card_id = card_id
+        self.new_id = (new_id or str(uuid4())) if card_id is None else None
         self.setup_ui()
 
     def setup_ui(self):
@@ -216,13 +207,13 @@ class CardInputRow(QFrame):
             self.setFixedHeight(new_row_height)
             self.updateGeometry()
 
-    def get_data(self):
-        word, definition = self.word_input.toPlainText().strip(), self.def_input.toPlainText().strip()
+    def get_draft(self):
         return {
             "id": self.card_id,
-            "word": word,
-            "definition": definition
-        } if word and definition else None
+            "new_id": self.new_id,
+            "word": self.word_input.toPlainText(),
+            "definition": self.def_input.toPlainText(),
+        }
 
 class CreateSetView(QWidget):
     cancel_requested = Signal()
@@ -233,6 +224,9 @@ class CreateSetView(QWidget):
         self.db = SupabaseManager()
         self.rows = []
         self.edit_set_id = None
+        self.edit_snapshot = None
+        self.is_saving = False
+        self.has_conflict = False
         self.is_autofilling = False
         self.search_matches = []
         self.current_search_index = -1
@@ -260,7 +254,7 @@ class CreateSetView(QWidget):
             QPushButton:hover { text-decoration: underline; }
         """)
         self.btn_cancel.setCursor(Qt.PointingHandCursor)
-        self.btn_cancel.clicked.connect(self.cancel_requested.emit)
+        self.btn_cancel.clicked.connect(self.on_cancel_requested)
         header_back_layout.addWidget(self.btn_cancel)
         header_back_layout.addStretch()
         self.main_layout.addLayout(header_back_layout)
@@ -278,6 +272,18 @@ class CreateSetView(QWidget):
         self.btn_save.clicked.connect(self.save_set)
         header_layout.addWidget(self.btn_save)
         self.main_layout.addWidget(header_widget)
+
+        self.conflict_banner = QWidget()
+        conflict_layout = QHBoxLayout(self.conflict_banner)
+        conflict_layout.setContentsMargins(0, 0, 0, 0)
+        conflict_message = QLabel("This study set changed in another session. Your draft is still here.")
+        conflict_message.setWordWrap(True)
+        conflict_layout.addWidget(conflict_message, 1)
+        self.btn_review_latest = QPushButton("Review latest version")
+        self.btn_review_latest.clicked.connect(self.review_latest_version)
+        conflict_layout.addWidget(self.btn_review_latest)
+        self.main_layout.addWidget(self.conflict_banner)
+        self.conflict_banner.hide()
 
         info_layout = QVBoxLayout()
         self.title_input = QLineEdit()
@@ -557,8 +563,8 @@ class CreateSetView(QWidget):
         new_row = self.add_row()
         QTimer.singleShot(10, lambda: self.scroll_area.ensureWidgetVisible(new_row))
 
-    def add_row(self, card_id=None):
-        row = CardInputRow(card_id=card_id)
+    def add_row(self, card_id=None, *, new_id=None):
+        row = CardInputRow(card_id=card_id, new_id=new_id)
         row.num_label.setText(str(len(self.rows) + 1))
         row.delete_requested.connect(self.remove_row)
         row.tab_reached_end.connect(self.handle_row_tab_out)
@@ -653,39 +659,105 @@ class CreateSetView(QWidget):
         self.refresh_search_if_visible()
 
     def clear_all(self):
-        self.reset_search_bar()
-        self.title_input.clear()
-        self.desc_input.clear()
         self.edit_set_id = None
+        self.edit_snapshot = None
+        self.set_conflict(False)
         self.title_main.setText("Create a new study set")
+        self.show_draft({"title": "", "description": ""}, [])
+
+    def show_draft(self, fields, cards):
+        self.reset_search_bar()
+        self.title_input.setText(fields.get("title") or "")
+        self.desc_input.setText(fields.get("description") or "")
         for row in self.rows:
             self.rows_layout.removeWidget(row)
             row.deleteLater()
         self.rows = []
-        for _ in range(3): self.add_row()
-        # Reset scroll to top
+        for card in cards:
+            row = self.add_row(card_id=card.get("id"), new_id=card.get("new_id"))
+            row.word_input.setPlainText(card.get("word") or "")
+            row.def_input.setPlainText(card.get("definition") or "")
+        if not self.rows:
+            for _ in range(3):
+                self.add_row()
         QTimer.singleShot(10, lambda: self.scroll_area.verticalScrollBar().setValue(0))
 
     def load_set_data(self, set_data):
-        self.reset_search_bar()
-        self.title_input.setText(set_data.get('title', ''))
-        self.desc_input.setText(set_data.get('description', ''))
-        self.edit_set_id = set_data.get('id')
+        try:
+            snapshot = self.db.get_card_set_for_edit(set_data["id"])
+        except Exception as exc:
+            QMessageBox.critical(self, "Open Set Error", str(exc))
+            return False
+
+        self.edit_set_id = snapshot["set"]["id"]
+        self.edit_snapshot = snapshot
+        self.set_conflict(False)
         self.title_main.setText("Edit study set")
-        for row in self.rows:
-            self.rows_layout.removeWidget(row)
-            row.deleteLater()
-        self.rows = []
-        cards = self.db.get_cards(self.edit_set_id)
-        if cards:
-            for card in cards:
-                row = self.add_row(card_id=card.get('id'))
-                row.word_input.setPlainText(card.get('word', ''))
-                row.def_input.setPlainText(card.get('definition', ''))
-        else:
-            for _ in range(3): self.add_row()
-        # Reset scroll to top
-        QTimer.singleShot(10, lambda: self.scroll_area.verticalScrollBar().setValue(0))
+        self.show_draft(snapshot["set"], snapshot["cards"])
+        return True
+
+    def set_conflict(self, has_conflict):
+        self.has_conflict = has_conflict
+        self.conflict_banner.setVisible(has_conflict)
+        self.btn_save.setEnabled(not has_conflict and not self.is_saving)
+
+    def review_latest_version(self):
+        if self.is_autofilling:
+            QMessageBox.warning(self, "Auto-fill in Progress", "Wait for auto-fill to finish before reviewing.")
+            return
+
+        try:
+            latest = self.db.get_card_set_for_edit(self.edit_set_id)
+            draft = {
+                "set": {"title": self.title_input.text(), "description": self.desc_input.text()},
+                "cards": [row.get_draft() for row in self.rows],
+            }
+            merged = merge_editor_draft(self.edit_snapshot, draft, latest, self.choose_conflict_value)
+        except MergeCancelled:
+            return
+        except Exception as exc:
+            QMessageBox.critical(self, "Load Latest Version Error", str(exc))
+            return
+
+        self.edit_snapshot = latest
+        self.show_draft(merged["set"], merged["cards"])
+        self.set_conflict(False)
+
+    def choose_conflict_value(self, label, draft, latest):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Review Conflicting Edit")
+        dialog.resize(720, 360)
+        layout = QVBoxLayout(dialog)
+        heading = QLabel(label)
+        heading.setTextFormat(Qt.PlainText)
+        heading.setWordWrap(True)
+        layout.addWidget(heading)
+
+        values = QHBoxLayout()
+        for caption, value in (("My draft", draft), ("Latest saved version", latest)):
+            column = QVBoxLayout()
+            column.addWidget(QLabel(caption))
+            if value is None:
+                text = "Card removed"
+            elif isinstance(value, tuple):
+                text = "\n\n".join(value)
+            else:
+                text = value
+            preview = QPlainTextEdit(text)
+            preview.setReadOnly(True)
+            column.addWidget(preview)
+            values.addLayout(column)
+        layout.addLayout(values)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
+        buttons.addButton("Use My Draft", QDialogButtonBox.ActionRole).clicked.connect(lambda: dialog.done(1))
+        buttons.addButton("Use Latest", QDialogButtonBox.ActionRole).clicked.connect(lambda: dialog.done(2))
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        choice = dialog.exec()
+        if choice == QDialog.Rejected:
+            raise MergeCancelled
+        return draft if choice == 1 else latest
 
     def on_cancel_requested(self):
         if self.is_autofilling:
@@ -695,6 +767,8 @@ class CreateSetView(QWidget):
         self.cancel_requested.emit()
 
     def save_set(self):
+        if self.is_saving or self.has_conflict:
+            return
         if self.is_autofilling:
             QMessageBox.warning(self, "Saving Disabled", "Please wait for the current auto-fill task to complete before Saving.")
             return
@@ -704,32 +778,63 @@ class CreateSetView(QWidget):
             QMessageBox.warning(self, "Validation Error", "Please enter a title for this study set.")
             return
             
-        cards_data = [d for r in self.rows if (d := r.get_data())]
+        original_cards = {card["id"]: card for card in self.edit_snapshot["cards"]} if self.edit_snapshot else {}
+        cards_data = []
+        for row in self.rows:
+            card = row.get_draft()
+            if card["id"] in original_cards:
+                original = original_cards[card["id"]]
+                for field in ("word", "definition"):
+                    card[field] = original[field] if card[field] == (original[field] or "") else card[field].strip()
+                cards_data.append(card)
+            else:
+                word, definition = card["word"].strip(), card["definition"].strip()
+                if word and definition:
+                    cards_data.append({"new_id": card["new_id"], "word": word, "definition": definition})
+                elif word or definition:
+                    QMessageBox.warning(self, "Incomplete Card", "Fill in both fields or remove the unfinished card.")
+                    return
         if not cards_data:
             QMessageBox.warning(self, "Validation Error", "Please add at least one complete card (term and definition).")
             return
 
-        # Show Loading Dialog
-        self.loading_dialog = LoadingDialog("Saving study set", self)
+        retained_ids = {card.get("id") for card in cards_data}
+        save_args = {
+            "set_id": self.edit_set_id,
+            "expected_version": self.edit_snapshot["set"]["edit_version"] if self.edit_snapshot else None,
+            "title": title,
+            "description": self.desc_input.text().strip(),
+            "cards": cards_data,
+            "deleted_ids": [card_id for card_id in original_cards if card_id not in retained_ids],
+        }
+
+        self.is_saving = True
+        self.btn_save.setEnabled(False)
+        self.loading_dialog = LoadingDialog("Saving study set", self, dismissible=False)
         self.loading_dialog.show()
 
-        # Start Background Worker
-        self.save_worker = SaveSetWorker(
-            self.db, 
-            self.edit_set_id, 
-            title, 
-            self.desc_input.text().strip(), 
-            cards_data
-        )
-        self.save_worker.finished.connect(self.on_save_finished)
+        self.save_worker = SaveSetWorker(self.db, save_args, self)
+        self.save_worker.saved.connect(self.on_save_finished)
+        self.save_worker.conflict.connect(self.on_save_conflict)
         self.save_worker.error.connect(self.on_save_error)
+        self.save_worker.finished.connect(self.save_worker.deleteLater)
         self.save_worker.start()
 
     def on_save_finished(self, set_data):
-        self.loading_dialog.close()
+        self.finish_saving()
         self.save_success.emit(set_data)
 
+    def on_save_conflict(self):
+        self.finish_saving()
+        self.set_conflict(True)
+
     def on_save_error(self, err_msg):
-        self.loading_dialog.close()
+        self.finish_saving()
         log_exception("CreateSetView.save_set", "Save failed", Exception(err_msg))
         QMessageBox.critical(self, "Save Error", f"Failed to save study set: {err_msg}")
+
+    def finish_saving(self):
+        self.loading_dialog.accept()
+        self.loading_dialog.deleteLater()
+        self.is_saving = False
+        self.btn_save.setEnabled(not self.has_conflict)

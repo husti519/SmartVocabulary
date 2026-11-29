@@ -1,14 +1,15 @@
 import sys
 from enum import IntEnum
 from PySide6.QtWidgets import (QMainWindow, QStackedWidget, QVBoxLayout, QWidget, QHBoxLayout, 
-                               QPushButton, QLabel, QFrame, QMessageBox)
+                               QPushButton, QLabel, QFrame, QMessageBox, QProgressBar)
 from PySide6.QtCore import Qt, QTimer
-from .home_view import HomeView
+from .home_view import CsvImportWorker, HomeView
 from .my_sets_view import MySetsView
 from .study_view import StudyView
 from .auth_view import LoginView, SignupView
 from .create_set_view import CreateSetView
 from .settings_view import SettingsView
+from ..backend.tts import TTSManager
 from ..utils.asset_manager import AssetManager
 
 class ViewIndex(IntEnum):
@@ -27,6 +28,8 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(AssetManager.get_icon("icons8-Vocabulary-100.png"))
         self.resize(1250, 800)
         self.previous_view_index = ViewIndex.HOME
+        self.import_worker = None
+        self.closing = False
 
         # Main Central Widget and Layout
         self.central_widget = QWidget()
@@ -47,8 +50,9 @@ class MainWindow(QMainWindow):
         self.login_view = LoginView()
         self.signup_view = SignupView()
         self.home_view = HomeView()
-        self.my_sets_view = MySetsView()
-        self.study_view = StudyView()
+        self.tts = TTSManager(self)
+        self.my_sets_view = MySetsView(tts=self.tts)
+        self.study_view = StudyView(tts=self.tts)
         self.create_set_view = CreateSetView()
         self.settings_view = SettingsView()
         
@@ -59,6 +63,14 @@ class MainWindow(QMainWindow):
         self.stacked_widget.insertWidget(ViewIndex.STUDY, self.study_view)
         self.stacked_widget.insertWidget(ViewIndex.CREATE_SET, self.create_set_view)
         self.stacked_widget.insertWidget(ViewIndex.SETTINGS, self.settings_view)
+
+        self.import_progress = QProgressBar()
+        self.import_progress.setFixedWidth(150)
+        self.cancel_import_button = QPushButton("Cancel Import")
+        self.cancel_import_button.clicked.connect(self.cancel_import)
+        self.statusBar().addPermanentWidget(self.import_progress)
+        self.statusBar().addPermanentWidget(self.cancel_import_button)
+        self.statusBar().hide()
 
         # Connect signals
         self.setup_connections()
@@ -260,6 +272,8 @@ class MainWindow(QMainWindow):
         self.settings_view.request_change_password.connect(self.handle_change_password)
 
         self.study_view.btn_back.clicked.connect(self.show_my_sets)
+        self.my_sets_view.word_search_idle.connect(self.finish_close_if_ready)
+        self.tts.idle.connect(self.finish_close_if_ready)
 
     def handle_login_success(self):
         """Called once when login is successful to initialize the sessionUI."""
@@ -404,8 +418,9 @@ class MainWindow(QMainWindow):
         self.home_view.refresh_data()
 
     def handle_edit_set(self, set_data):
+        if self.check_navigation_lock() or not self.create_set_view.load_set_data(set_data):
+            return
         self.previous_view_index = ViewIndex(self.stacked_widget.currentIndex())
-        self.create_set_view.load_set_data(set_data)
         self.stacked_widget.setCurrentWidget(self.create_set_view)
         self.update_sidebar_selection(None)
 
@@ -443,61 +458,110 @@ class MainWindow(QMainWindow):
         self.my_sets_view.open_detail(set_data)
 
     def handle_import(self, import_data):
-        file_path = import_data.get("file_path")
-        title = import_data.get("title")
-        
-        result = self.home_view.db.import_from_csv(file_path, custom_title=title)
-        
-        if "success" in result:
-            QMessageBox.information(self, "Success", f"Successfully imported '{title}' with {result['count']} flashcards!")
-            self.home_view.refresh_data()
-        else:
-            QMessageBox.critical(self, "Error", f"Failed to import: {result.get('error', 'Unknown error')}")
+        self.start_import([(import_data["file_path"], import_data["title"])])
 
     def handle_batch_import(self, file_paths):
-        from PySide6.QtWidgets import QProgressDialog
-        from .home_view import BatchImportWorker
-        
-        progress = QProgressDialog("Importing files...", "Cancel", 0, len(file_paths), self)
-        progress.setWindowTitle("Batch Import")
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)
-        progress.setAutoClose(True)
-        
-        # Create worker
-        self.batch_worker = BatchImportWorker(self.home_view.db, file_paths)
-        
-        def update_progress(index, file_name):
-            progress.setLabelText(f"Processing ({index+1}/{len(file_paths)}): {file_name}")
-            progress.setValue(index)
-            if progress.wasCanceled():
-                self.batch_worker.terminate()
+        self.start_import([(path, None) for path in file_paths])
 
-        self.batch_worker.progress.connect(update_progress)
-        self.batch_worker.finished.connect(lambda results: self.on_batch_import_finished(results, progress))
-        
-        self.batch_worker.start()
+    def start_import(self, files):
+        if not files or self.import_worker is not None or self.closing:
+            return
+        self.import_worker = CsvImportWorker(self.home_view.db, files, self)
+        self.import_worker.progress.connect(self.update_import_progress)
+        self.import_worker.finished.connect(self.on_import_finished)
+        self.home_view.btn_import.setEnabled(False)
+        self.btn_logout.setEnabled(False)
+        self.settings_view.btn_withdraw.setEnabled(False)
+        self.settings_view.btn_change_pw.setEnabled(False)
+        self.import_progress.setRange(0, len(files))
+        self.import_progress.setValue(0)
+        self.import_progress.show()
+        self.cancel_import_button.setEnabled(True)
+        self.cancel_import_button.setVisible(len(files) > 1)
+        self.statusBar().showMessage("Importing CSV files…")
+        self.statusBar().show()
+        self.import_worker.start()
 
-    def on_batch_import_finished(self, results, progress_dialog):
-        progress_dialog.setValue(len(results))
-        
-        success_count = sum(1 for r in results if "success" in r["result"])
-        fail_count = len(results) - success_count
-        
-        summary = f"Import completed.\nSuccess: {success_count}\nFailed: {fail_count}"
-        
-        if fail_count > 0:
-            errors = "\n\nDetails of failures:"
-            for r in results:
-                if "error" in r["result"]:
-                    errors += f"\n- {r['file']}: {r['result']['error']}"
-            summary += errors
-            QMessageBox.warning(self, "Batch Import Results", summary)
+    def update_import_progress(self, index, filename):
+        self.import_progress.setValue(index)
+        if not self.closing and self.cancel_import_button.isEnabled():
+            self.statusBar().showMessage(f"Importing {index + 1}/{self.import_progress.maximum()} · {filename}")
+
+    def cancel_import(self):
+        if self.import_worker is not None:
+            self.import_worker.requestInterruption()
+            self.cancel_import_button.setEnabled(False)
+            self.statusBar().showMessage("Finishing the current CSV file…")
+
+    def on_import_finished(self):
+        worker = self.import_worker
+        self.import_worker = None
+        worker.deleteLater()
+        self.import_progress.hide()
+        self.cancel_import_button.hide()
+        if self.closing:
+            self.finish_close_if_ready()
+            return
+
+        self.home_view.btn_import.setEnabled(True)
+        self.btn_logout.setEnabled(True)
+        self.settings_view.btn_withdraw.setEnabled(True)
+        self.settings_view.btn_change_pw.setEnabled(True)
+        self.statusBar().clearMessage()
+        self.statusBar().hide()
+        if worker.sets_snapshot is not None:
+            self.home_view.update_set_list(*worker.sets_snapshot)
+            self.my_sets_view.update_set_list(*worker.sets_snapshot)
+
+        successes = sum("success" in entry["result"] for entry in worker.results)
+        failures = [entry for entry in worker.results if "success" not in entry["result"]]
+        skipped = len(worker.files) - len(worker.results)
+        if len(worker.files) == 1 and successes:
+            title = worker.files[0][1]
+            count = worker.results[0]["result"]["count"]
+            summary = f"Imported '{title}' with {count} flashcards."
         else:
-            QMessageBox.information(self, "Batch Import Success", summary)
-            
-        self.home_view.refresh_data()
-        self.my_sets_view.refresh_sets()
+            summary = f"Imported {successes} file(s). Failed {len(failures)}."
+            if skipped:
+                summary += f" Skipped {skipped}."
+            for entry in failures:
+                summary += f"\n{entry['file']} · {entry['result']['error']}"
+        if worker.refresh_error:
+            summary += "\nReopen My Sets to refresh the list."
+
+        message = QMessageBox(self)
+        message.setWindowTitle("CSV Import Results")
+        message.setIcon(QMessageBox.Warning if failures or worker.refresh_error else QMessageBox.Information)
+        message.setTextFormat(Qt.PlainText)
+        message.setText(summary)
+        message.setStandardButtons(QMessageBox.Ok)
+        message.setWindowModality(Qt.NonModal)
+        message.setAttribute(Qt.WA_DeleteOnClose)
+        message.show()
+
+    def background_tasks_running(self):
+        return (self.import_worker is not None or self.tts.worker is not None
+                or self.my_sets_view.word_search_worker is not None)
+
+    def closeEvent(self, event):
+        if not self.closing:
+            self.closing = True
+            self.my_sets_view.cancel_word_search()
+            self.tts.stop_for_close()
+            if self.import_worker is not None:
+                self.import_worker.stop_for_close()
+        if self.background_tasks_running():
+            event.ignore()
+            self.central_widget.setEnabled(False)
+            self.cancel_import_button.setEnabled(False)
+            self.statusBar().showMessage("Finishing background tasks before closing…")
+            self.statusBar().show()
+            return
+        super().closeEvent(event)
+
+    def finish_close_if_ready(self):
+        if self.closing and not self.background_tasks_running():
+            QTimer.singleShot(0, self.close)
 
     def update_sidebar_selection(self, active_btn):
         # Reset all styles
@@ -511,6 +575,8 @@ class MainWindow(QMainWindow):
 
     def check_navigation_lock(self):
         """Returns True if navigation is locked (e.g. AI is working)."""
+        if self.create_set_view.is_saving:
+            return True
         if self.create_set_view.is_autofilling or self.settings_view.is_busy:
             QMessageBox.warning(self, "Navigation Disabled", 
                                 "Please wait for the current AI task to complete before leaving this page.")
@@ -569,7 +635,7 @@ class MainWindow(QMainWindow):
         self.stacked_widget.setCurrentWidget(self.study_view)
 
     def handle_logout(self):
-        if self.check_navigation_lock(): return
+        if self.import_worker is not None or self.check_navigation_lock(): return
         # Perform logout logic
         self.home_view.db.sign_out()
         

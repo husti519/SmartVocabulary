@@ -1,3 +1,5 @@
+from time import monotonic
+
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
                              QPushButton, QScrollArea, QFrame, QGridLayout, QStackedWidget, 
                              QMessageBox, QLineEdit, QComboBox, QRadioButton, QDialog)
@@ -8,6 +10,23 @@ from .components.set_card import SetCardWidget
 from .components.loading_dialog import LoadingDialog
 from ..utils.config_manager import ConfigManager
 from ..utils.asset_manager import AssetManager
+
+class WordSearchWorker(QThread):
+    def __init__(self, db, request_id, query, parent=None):
+        super().__init__(parent)
+        self.db = db
+        self.request_id = request_id
+        self.query = query
+        self.results = []
+        self.error = None
+
+    def run(self):
+        if not self.isInterruptionRequested():
+            try:
+                self.results = self.db.search_words(self.query)
+            except Exception as exc:
+                self.error = str(exc)
+
 
 class StudyLoadingWorker(QThread):
     finished = Signal(list)
@@ -423,10 +442,10 @@ class SetDetailView(QWidget):
     delete_requested = Signal(dict)
     export_requested = Signal(dict)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, tts=None):
         super().__init__(parent)
         self.db = SupabaseManager()
-        self.tts = TTSManager()
+        self.tts = tts if tts is not None else TTSManager(self)
         self.set_data = None
         self.all_cards_original = [] # Store original order from DB
         self.all_cards_raw = [] # Store raw card data for sorting
@@ -968,6 +987,7 @@ class SetDetailView(QWidget):
             row.setVisible(query in row.word.lower() or query in row.definition.lower())
 
     def load_set(self, set_data, target_word=None):
+        self.tts.stop()
         self.exit_selection_mode()
         self.set_data = set_data
         self.title_label.setText(set_data['title'])
@@ -988,6 +1008,10 @@ class SetDetailView(QWidget):
     def handle_tts(self, word):
         self.tts.speak(word)
 
+    def hideEvent(self, event):
+        self.tts.stop()
+        super().hideEvent(event)
+
 class MySetsView(QWidget):
     study_requested = Signal(dict)
     edit_requested = Signal(dict)
@@ -997,15 +1021,20 @@ class MySetsView(QWidget):
     bulk_export_requested = Signal(list)
     bulk_delete_requested = Signal(list)
     start_study = Signal(list) # Emitted when cards are loaded and shuffled
+    word_search_idle = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, tts=None):
         super().__init__(parent)
         self.db = SupabaseManager()
         self.all_sets_data = [] # Cache for local set filtering
+        self.sets_refresh_time = 0
+        self.word_search_worker = None
+        self.pending_word_search = None
+        self.word_search_id = 0
         self._columns = 3
-        self.setup_ui()
+        self.setup_ui(tts)
 
-    def setup_ui(self):
+    def setup_ui(self, tts):
         # ... existing setup_ui code ...
         self.main_layout = QVBoxLayout(self)
         self.main_layout.setContentsMargins(0, 0, 0, 0)
@@ -1110,6 +1139,7 @@ class MySetsView(QWidget):
             QLineEdit:focus { border: 1px solid #3498db; }
         """)
         self.search_input.returnPressed.connect(self.perform_search)
+        self.search_input.textChanged.connect(self.cancel_word_search)
         search_row.addWidget(self.search_input)
 
         self.btn_search = QPushButton("🔍 Search")
@@ -1181,7 +1211,7 @@ class MySetsView(QWidget):
         list_layout.addWidget(self.content_stack)
 
         # 2. Detail View
-        self.detail_view = SetDetailView()
+        self.detail_view = SetDetailView(tts=tts)
         self.detail_view.back_requested.connect(lambda: self.stacked_widget.setCurrentIndex(0))
         self.detail_view.study_requested.connect(self.start_study_session)
         self.detail_view.edit_requested.connect(self.edit_requested.emit)
@@ -1190,6 +1220,10 @@ class MySetsView(QWidget):
 
         self.stacked_widget.addWidget(self.list_view)
         self.stacked_widget.addWidget(self.detail_view)
+
+    def hideEvent(self, event):
+        self.cancel_word_search()
+        super().hideEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1243,6 +1277,7 @@ class MySetsView(QWidget):
         QMessageBox.critical(self, "Error", f"Failed to load cards: {err_msg}")
 
     def on_search_mode_changed(self, index):
+        self.cancel_word_search()
         if index == 0:
             self.search_input.setPlaceholderText("Search your study sets...")
         else:
@@ -1271,12 +1306,54 @@ class MySetsView(QWidget):
                 self.search_db_words(query)
 
     def search_db_words(self, query):
+        self.cancel_word_search()
         self.clear_word_results()
-        results = self.db.search_words(query)
+        self.show_word_search_message("Searching for words…")
+        self.pending_word_search = (self.word_search_id, query)
+        self.start_pending_word_search()
+
+    def cancel_word_search(self):
+        worker = self.word_search_worker
+        if self.pending_word_search is not None or (worker is not None and worker.request_id == self.word_search_id):
+            self.clear_word_results()
+        self.word_search_id += 1
+        self.pending_word_search = None
+        if worker is not None:
+            worker.requestInterruption()
+
+    def start_pending_word_search(self):
+        if self.word_search_worker is not None or self.pending_word_search is None:
+            return
+        request_id, query = self.pending_word_search
+        self.pending_word_search = None
+        self.word_search_worker = WordSearchWorker(self.db, request_id, query, self)
+        self.word_search_worker.finished.connect(self.on_word_search_finished)
+        self.word_search_worker.start()
+
+    def on_word_search_finished(self):
+        worker = self.word_search_worker
+        self.word_search_worker = None
+        worker.deleteLater()
+        if worker.request_id == self.word_search_id and self.isVisible():
+            self.clear_word_results()
+            if worker.error is not None:
+                self.show_word_search_message(f"Word search failed. {worker.error}")
+            else:
+                self.show_word_search_results(worker.results)
+        self.start_pending_word_search()
+        if self.word_search_worker is None:
+            self.word_search_idle.emit()
+
+    def show_word_search_message(self, message):
+        label = QLabel(message)
+        label.setTextFormat(Qt.PlainText)
+        label.setWordWrap(True)
+        label.setStyleSheet("color: #586380; font-size: 16px; padding: 20px;")
+        self.word_results_layout.addWidget(label)
+
+    def show_word_search_results(self, results):
         if not results:
-            label = QLabel("No matching words found.")
-            label.setStyleSheet("color: #586380; font-size: 16px; padding: 20px;")
-            self.word_results_layout.addWidget(label)
+            self.show_word_search_message("No matching words found.")
         else:
             for card in results:
                 res_widget = WordSearchResultWidget(card)
@@ -1465,10 +1542,20 @@ class MySetsView(QWidget):
             self.open_detail(set_data)
 
     def refresh_sets(self):
-        self.all_sets_data = self.db.get_card_sets()
+        started_at = monotonic()
+        self.update_set_list(self.db.get_card_sets(), started_at)
+
+    def update_set_list(self, sets, started_at):
+        if started_at < self.sets_refresh_time:
+            return
+        self.sets_refresh_time = started_at
+        self.all_sets_data = sets
         self.update_grid_display()
+        if self.is_selection_mode:
+            self.update_selection_count()
 
     def update_grid_display(self):
+        selected_ids = {card.set_data['id'] for card in self.active_cards if card.is_selected}
         # 1. Clear existing grid items
         while self.grid_layout.count():
             item = self.grid_layout.takeAt(0)
@@ -1518,6 +1605,7 @@ class MySetsView(QWidget):
                 # If we refresh while in selection mode, preserve it
                 if self.is_selection_mode:
                     card.set_selection_mode(True)
+                    card.set_selected(set_data['id'] in selected_ids)
             
             # Reset stretches and add a spacer column to keep cards left-aligned
             for col in range(self.grid_layout.columnCount()):
@@ -1533,11 +1621,13 @@ class MySetsView(QWidget):
             self.refresh_sets()
 
     def open_detail(self, set_data, target_word=None):
+        self.cancel_word_search()
         self.detail_view.load_set(set_data, target_word)
         self.stacked_widget.setCurrentIndex(1)
 
     def clear_search(self):
         """Clears the search input and resets the view to show all sets."""
+        self.cancel_word_search()
         self.search_input.clear()
         self.search_mode.setCurrentIndex(0)
         self.content_stack.setCurrentIndex(0)

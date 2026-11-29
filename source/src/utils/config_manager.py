@@ -163,16 +163,29 @@ class ConfigManager(QObject):
     @staticmethod
     def save_supabase_config(url, key, sync=True):
         ConfigManager._ensure_loaded()
-        ConfigManager._config_cache['supabase_url'] = url
-        ConfigManager._config_cache['supabase_key'] = key
-        if sync:
-            ConfigManager.sync()
-        return True
+        previous = ConfigManager._config_cache
+        ConfigManager._config_cache = {**previous, 'supabase_url': url, 'supabase_key': key}
+        if not sync or ConfigManager.sync():
+            return True
+        ConfigManager._config_cache = previous
+        return False
 
     @staticmethod
     def get_supabase_config():
         ConfigManager._ensure_loaded()
         return ConfigManager._config_cache.get('supabase_url'), ConfigManager._config_cache.get('supabase_key')
+
+    @staticmethod
+    def get_remembered_email():
+        ConfigManager._ensure_loaded()
+        email = ConfigManager._config_cache.get("remembered_email")
+        return email if isinstance(email, str) else ""
+
+    @staticmethod
+    def save_remembered_email(email):
+        ConfigManager._ensure_loaded()
+        ConfigManager._config_cache["remembered_email"] = email
+        return ConfigManager.sync()
 
     @staticmethod
     def save_sort_preference(view_key, index, sync=True):
