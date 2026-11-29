@@ -1,0 +1,12 @@
+-r requirements.txt
+
+# Tools for building the Windows executable. Pillow converts the PNG icon.
+pillow==12.2.0
+pyinstaller==6.20.0
+
+# Additional PyInstaller dependencies pinned for Windows builds.
+altgraph==0.17.5
+pefile==2024.8.26 ; sys_platform == "win32"
+pyinstaller-hooks-contrib==2026.5
+pywin32-ctypes==0.2.3 ; sys_platform == "win32"
+setuptools==82.0.1

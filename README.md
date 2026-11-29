@@ -95,18 +95,26 @@ Smart Vocabulary에서 영단어를 입력하면 단어 뜻, 예문, 발음기�
 1. Repository 클론
    ```bash
    git clone https://github.com/husti519/SmartVocabulary.git
-   cd SmartVocabulary
+   cd SmartVocabulary/source
    ```
 2. 가상환경 구축 및 라이브러리 설치
    ```bash
    python -m venv .venv
    .venv\Scripts\activate
-   pip install -r requirements.txt
+   python -m pip install -r requirements.txt
    ```
 3. 프로그램 실행
    ```bash
    python main.py
    ```  
+
+앱의 직접 의존성을 변경할 때는 `requirements.in`을 수정하고, Windows의 별도 Python 3.13 가상환경에서
+다음 명령으로 간접 의존성까지 고정한 `requirements.txt`를 다시 생성합니다.
+
+```powershell
+python -m pip install pip-tools==7.7.0
+python -m piptools compile --strip-extras --no-emit-index-url requirements.in
+```
 <br>
 
 # SmartVocabulary 패키징 가이드 (pyinstaller)
@@ -119,8 +127,9 @@ Smart Vocabulary에서 영단어를 입력하면 단어 뜻, 예문, 발음기�
 2. 생성된 SmartVocabulary.spec 파일을 편집하여 datas 경로에 리소스 폴더 경로(assets)를 
 지정하거나 아이콘 파일의 경로를 추가할 수 있습니다.
 
-3. 다음 명령어로 패키징하면 결과물이 dist 폴더에 생성됩니다.
+3. `source` 폴더에서 EXE 빌드용 패키지를 설치하고 패키징합니다. 결과물은 `dist` 폴더에 생성됩니다.
     ```bash
+    python -m pip install -r requirements-build.txt
     pyinstaller SmartVocabulary.spec
     ```
 4. pyinstaller로 패키징된 프로그램을 실행하면 작업관리자의 프로세스 상세정보 탭에서 같은 

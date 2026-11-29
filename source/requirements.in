@@ -1,0 +1,8 @@
+# Direct dependencies for running SmartVocabulary.
+google-genai==2.4.0
+gTTS==2.5.4
+httpx==0.28.1
+postgrest==2.30.0
+PySide6==6.11.0
+supabase==2.30.0
+supabase-auth==2.30.0
