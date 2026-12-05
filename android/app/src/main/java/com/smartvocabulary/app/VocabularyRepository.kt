@@ -57,7 +57,7 @@ internal data class VocabularyCard(
 }
 
 @Serializable
-private data class UpdatedCard(val id: String)
+private data class RowId(val id: String)
 
 @Serializable
 private data class AccountProfile(val id: String, val username: String)
@@ -151,12 +151,38 @@ internal class VocabularyRepository(private val client: SupabaseClient) {
         return readPages<StudySet> { offset ->
             client.from("card_sets").select(Columns.list("id", "title", "description")) {
                 filter { eq("user_id", userId) }
-                order("created_at", Order.DESCENDING, nullsFirst = true)
+                order("created_at", Order.DESCENDING)
                 order("id", Order.ASCENDING)
                 count(Count.EXACT)
                 range(offset, offset + PAGE_SIZE - 1)
             }
         }.distinctBy(StudySet::id)
+    }
+
+    suspend fun deleteStudySet(setId: String) {
+        val userId = requireNotNull(accountId)
+        val table = client.from("card_sets")
+        val idColumn = Columns.list("id")
+        val deleted = table.delete {
+            filter {
+                eq("id", setId)
+                eq("user_id", userId)
+            }
+            select(idColumn)
+        }.decodeList<RowId>()
+        if (deleted.isNotEmpty()) {
+            check(deleted.single().id == setId)
+            return
+        }
+
+        // A different device or a previous attempt may already have removed the set.
+        val remaining = table.select(idColumn) {
+            filter {
+                eq("id", setId)
+                eq("user_id", userId)
+            }
+        }.decodeList<RowId>()
+        check(remaining.isEmpty())
     }
 
     suspend fun cards(setId: String): List<VocabularyCard> {
@@ -185,7 +211,7 @@ internal class VocabularyRepository(private val client: SupabaseClient) {
             }
             select(Columns.list("id"))
         }
-        check(response.decodeList<UpdatedCard>().singleOrNull()?.id == cardId)
+        check(response.decodeList<RowId>().singleOrNull()?.id == cardId)
     }
 
     suspend fun searchWords(query: String): List<WordSearchHit> {

@@ -90,7 +90,7 @@ class VocabularyRepositoryTest {
                 }
                 "/rest/v1/card_sets" -> {
                     assertEquals("eq.owner-1", query["user_id"])
-                    assertEquals("created_at.desc.nullsfirst,id.asc.nullslast", query["order"])
+                    assertEquals("created_at.desc.nullslast,id.asc.nullslast", query["order"])
                     respond(
                         """[{"id":"set-1","title":"My set","description":null}]""",
                         headers = headersOf(json, HttpHeaders.ContentRange to listOf("0-0/1")),
@@ -144,6 +144,54 @@ class VocabularyRepositoryTest {
                     ),
                     requests,
                 )
+            }
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun `deleting a set is owner scoped and retries recognize a set already gone`() = runBlocking {
+        var deleted = false
+        val engine = MockEngine { request ->
+            val json = headersOf(HttpHeaders.ContentType, "application/json")
+            when (request.url.encodedPath) {
+                "/auth/v1/token" -> respond(AUTH_RESPONSE, headers = json)
+                "/rest/v1/card_sets" -> {
+                    val query = request.url.parameters
+                    val target = query["id"]
+                    assertTrue(target == "eq.set-1" || target == "eq.blocked")
+                    assertEquals("eq.owner-1", query["user_id"])
+                    assertEquals("id", query["select"])
+                    assertEquals("Bearer test-access-token", request.headers[HttpHeaders.Authorization])
+                    val result = when (request.method) {
+                        HttpMethod.Delete -> {
+                            assertEquals("return=representation", request.headers["Prefer"])
+                            if (target == "eq.set-1" && !deleted) {
+                                deleted = true
+                                """[{"id":"set-1"}]"""
+                            } else {
+                                "[]"
+                            }
+                        }
+                        HttpMethod.Get -> if (target == "eq.blocked") """[{"id":"blocked"}]""" else "[]"
+                        else -> error("Unexpected HTTP method ${request.method}")
+                    }
+                    respond(result, headers = json)
+                }
+                else -> error("Unexpected request path ${request.url.encodedPath}")
+            }
+        }
+        val client = testClient(engine)
+        try {
+            withTimeout(5_000) {
+                val repository = VocabularyRepository(client)
+                repository.signIn("tester@example.com", "example-password")
+                repository.deleteStudySet("set-1")
+                assertTrue(deleted)
+                repository.deleteStudySet("set-1")
+                val rejected = runCatching { repository.deleteStudySet("blocked") }
+                assertTrue(rejected.exceptionOrNull() is IllegalStateException)
             }
         } finally {
             client.close()

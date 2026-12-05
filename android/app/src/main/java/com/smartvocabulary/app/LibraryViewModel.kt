@@ -26,7 +26,9 @@ internal data class LibraryState(
     val signedIn: Boolean = false,
     val busy: Boolean = false,
     val sets: List<StudySet> = emptyList(),
+    val setSort: StudySetSort = StudySetSort.Latest,
     val selectedSet: StudySet? = null,
+    val deletingSet: Boolean = false,
     val cards: List<VocabularyCard> = emptyList(),
     val study: StudySession? = null,
     val savingStar: Boolean = false,
@@ -84,6 +86,7 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     private val repository = VocabularyRepository.forApp
     private val geminiKeys = GeminiKeyStore(application)
     private val loginPreferences = application.getSharedPreferences("login", Context.MODE_PRIVATE)
+    private val libraryPreferences = application.getSharedPreferences("library", Context.MODE_PRIVATE)
     private val mutableState = MutableStateFlow(
         initialState(signedIn = repository?.hasSession == true),
     )
@@ -114,9 +117,11 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
 
     private fun initialState(signedIn: Boolean = false, @StringRes error: Int? = null): LibraryState {
         val rememberedEmail = loginPreferences.getString(REMEMBERED_EMAIL, null).orEmpty()
+        val savedSort = libraryPreferences.getString(SET_SORT, null)
         return LibraryState(
             configured = repository != null,
             signedIn = signedIn,
+            setSort = StudySetSort.entries.firstOrNull { it.name == savedSort } ?: StudySetSort.Latest,
             loginEmail = rememberedEmail,
             rememberEmail = rememberedEmail.isNotBlank(),
             error = error,
@@ -365,11 +370,44 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     }
 
     fun closeSet() {
+        if (mutableState.value.deletingSet) return
         request?.cancel()
         mutableState.update {
             it.copy(selectedSet = null, cards = emptyList(), study = null, focusCardId = null, busy = false, error = null)
         }
         if (mutableState.value.search?.submitted == true) submitWordSearch()
+    }
+
+    fun setStudySetSort(sort: StudySetSort) {
+        libraryPreferences.edit { putString(SET_SORT, sort.name) }
+        mutableState.update { it.copy(setSort = sort) }
+    }
+
+    fun deleteSelectedSet() {
+        val repo = repository ?: return
+        val current = mutableState.value
+        val setId = current.selectedSet?.id ?: return
+        if (current.busy || current.savingStar || current.editor != null || current.study != null) return
+
+        mutableState.update { it.copy(deletingSet = true) }
+        startRequest(R.string.delete_set_failed) {
+            try {
+                repo.deleteStudySet(setId)
+                mutableState.update { state ->
+                    state.copy(
+                        sets = state.sets.filterNot { it.id == setId },
+                        selectedSet = null,
+                        cards = emptyList(),
+                        focusCardId = null,
+                        search = state.search?.let { search ->
+                            search.copy(hits = search.hits.filterNot { it.studySet.id == setId })
+                        },
+                    )
+                }
+            } finally {
+                mutableState.update { it.copy(deletingSet = false) }
+            }
+        }
     }
 
     fun openWordSearch() {
@@ -407,7 +445,9 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     }
 
     fun editSelectedSet() {
-        val id = mutableState.value.selectedSet?.id ?: return
+        val current = mutableState.value
+        val id = current.selectedSet?.id ?: return
+        if (current.busy) return
         mutableState.update { it.copy(editor = SetEditorState(setId = id), error = null) }
         loadEditor()
     }
@@ -607,7 +647,9 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
 
     fun refresh() {
         val repo = repository ?: return
-        val selected = mutableState.value.selectedSet
+        val current = mutableState.value
+        if (current.deletingSet) return
+        val selected = current.selectedSet
         if (selected == null) {
             startRequest(R.string.sets_unavailable) {
                 val sets = repo.studySets()
@@ -658,5 +700,6 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
 
     private companion object {
         const val REMEMBERED_EMAIL = "remembered_email"
+        const val SET_SORT = "set_sort"
     }
 }

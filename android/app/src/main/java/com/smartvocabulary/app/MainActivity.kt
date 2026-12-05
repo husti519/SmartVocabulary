@@ -8,6 +8,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -25,10 +26,14 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -218,7 +223,7 @@ private fun LibraryBar(state: LibraryState, viewModel: LibraryViewModel) {
             if (state.study != null) {
                 TextButton(onClick = viewModel::endStudy) { Text(stringResource(R.string.back_to_set)) }
             } else if (selected != null) {
-                TextButton(onClick = viewModel::closeSet) {
+                TextButton(onClick = viewModel::closeSet, enabled = !state.deletingSet) {
                     Text(stringResource(if (state.search != null) R.string.back_to_search else R.string.back_to_sets))
                 }
             } else if (searching) {
@@ -243,6 +248,8 @@ private fun LibraryBar(state: LibraryState, viewModel: LibraryViewModel) {
 @Composable
 private fun LibraryScreen(state: LibraryState, viewModel: LibraryViewModel, modifier: Modifier) {
     val selected = state.selectedSet
+    val sortedSets = remember(state.sets, state.setSort) { state.setSort.applyTo(state.sets) }
+    var confirmDelete by rememberSaveable(selected?.id) { mutableStateOf(false) }
     val setsScroll = rememberLazyListState()
     val cardsScroll = key(selected?.id) { rememberLazyListState() }
     val focusCard = state.focusCardId
@@ -254,6 +261,29 @@ private fun LibraryScreen(state: LibraryState, viewModel: LibraryViewModel, modi
                 cardsScroll.scrollToItem(controls + index)
             }
         }
+    }
+    if (selected != null && confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text(stringResource(R.string.delete_set_title)) },
+            text = { Text(stringResource(R.string.delete_set_message, setTitle(selected))) },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = false }) {
+                    Text(stringResource(R.string.cancel_set_delete))
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDelete = false
+                        viewModel.deleteSelectedSet()
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) {
+                    Text(stringResource(R.string.delete_set))
+                }
+            },
+        )
     }
     LazyColumn(
         modifier = modifier,
@@ -279,14 +309,20 @@ private fun LibraryScreen(state: LibraryState, viewModel: LibraryViewModel, modi
                 }
             }
             item {
-                TextButton(onClick = viewModel::openGeminiSettings) {
-                    Text(stringResource(R.string.gemini_key_settings))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SetSortMenu(state.setSort, viewModel::setStudySetSort)
+                    TextButton(onClick = viewModel::openGeminiSettings) {
+                        Text(stringResource(R.string.gemini_key_settings))
+                    }
                 }
             }
             if (!state.busy && state.error == null && state.sets.isEmpty()) {
                 item { Text(stringResource(R.string.no_sets)) }
             }
-            items(state.sets, key = { it.id }) { studySet ->
+            items(sortedSets, key = { it.id }) { studySet ->
                 Card(onClick = { viewModel.openSet(studySet) }, modifier = Modifier.fillMaxWidth()) {
                     LibraryRow(setTitle(studySet), studySet.description)
                 }
@@ -296,18 +332,27 @@ private fun LibraryScreen(state: LibraryState, viewModel: LibraryViewModel, modi
                 item { Text(description, style = MaterialTheme.typography.bodyMedium) }
             }
             item {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    OutlinedButton(
-                        onClick = viewModel::editSelectedSet,
-                        enabled = !state.busy,
-                        modifier = Modifier.weight(1f),
-                    ) { Text(stringResource(R.string.edit_set)) }
-                    Button(
-                        onClick = viewModel::startStudy,
-                        enabled = !state.busy && state.cards.isNotEmpty(),
-                        modifier = Modifier.weight(1f),
+                Column {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        OutlinedButton(
+                            onClick = viewModel::editSelectedSet,
+                            enabled = !state.busy,
+                            modifier = Modifier.weight(1f),
+                        ) { Text(stringResource(R.string.edit_set)) }
+                        Button(
+                            onClick = viewModel::startStudy,
+                            enabled = !state.busy && state.cards.isNotEmpty(),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(stringResource(R.string.start_study))
+                        }
+                    }
+                    TextButton(
+                        onClick = { confirmDelete = true },
+                        enabled = !state.busy && !state.savingStar,
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                     ) {
-                        Text(stringResource(R.string.start_study))
+                        Text(stringResource(R.string.delete_set))
                     }
                 }
             }
@@ -326,6 +371,27 @@ private fun LibraryScreen(state: LibraryState, viewModel: LibraryViewModel, modi
                         card.definition,
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SetSortMenu(sort: StudySetSort, onSelect: (StudySetSort) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        OutlinedButton(onClick = { expanded = true }) {
+            Text(stringResource(R.string.set_sort, stringResource(sort.label)))
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            StudySetSort.entries.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(option.label)) },
+                    onClick = {
+                        expanded = false
+                        onSelect(option)
+                    },
+                )
             }
         }
     }
