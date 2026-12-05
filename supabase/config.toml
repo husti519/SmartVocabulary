@@ -1,0 +1,4 @@
+project_id = "smartvocabulary"
+
+[functions.vocabulary-autofill]
+verify_jwt = true

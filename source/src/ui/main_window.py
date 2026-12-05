@@ -266,7 +266,9 @@ class MainWindow(QMainWindow):
         self.my_sets_view.bulk_delete_requested.connect(self.handle_bulk_delete_sets)
 
         self.create_set_view.cancel_requested.connect(self.handle_back_navigation)
+        self.create_set_view.back_snapshot_ready.connect(self.handle_back_to_edited_set)
         self.create_set_view.save_success.connect(self.handle_save_success)
+        self.create_set_view.request_idle.connect(self.finish_close_if_ready)
 
         self.settings_view.request_logout.connect(self.handle_logout)
         self.settings_view.request_change_password.connect(self.handle_change_password)
@@ -395,6 +397,13 @@ class MainWindow(QMainWindow):
     def handle_back_navigation(self):
         """Returns to the previous view after cancel."""
         if self.check_navigation_lock(): return
+        detail = self.my_sets_view.detail_view
+        if (self.previous_view_index == ViewIndex.MY_SETS
+                and self.my_sets_view.stacked_widget.currentWidget() is detail
+                and self.create_set_view.edit_set_id is not None
+                and (detail.set_data or {}).get("id") == self.create_set_view.edit_set_id):
+            self.create_set_view.start_latest_set_read(returning=True)
+            return
         
         self.stacked_widget.setCurrentIndex(self.previous_view_index)
         # Re-sync sidebar based on which view we returned to
@@ -405,17 +414,36 @@ class MainWindow(QMainWindow):
             self.update_sidebar_selection(self.btn_nav_sets)
             self.my_sets_view.refresh_sets()
 
-    def handle_save_success(self, set_data):
-        "Can not save during AI Task"
-        if self.check_navigation_lock(): return
+    def handle_back_to_edited_set(self, result):
+        if result.sets_snapshot is not None:
+            self.my_sets_view.update_set_list(*result.sets_snapshot)
+        if result.snapshot is not None:
+            self.my_sets_view.open_detail(result.snapshot["set"], cards=result.snapshot["cards"])
+        else:
+            self.my_sets_view.stacked_widget.setCurrentIndex(0)
+        self.update_sidebar_selection(self.btn_nav_sets)
+        self.stacked_widget.setCurrentWidget(self.my_sets_view)
+        if result.snapshot is None:
+            QMessageBox.warning(
+                self, "Could Not Open Study Set", result.error or "This study set is no longer available."
+            )
 
-        """Called when a set is successfully saved. Navigates to the set's detail view."""
-        # First ensure we are logically in the My Sets view state
-        self.show_my_sets()
-        # Then open the specific detail view
-        self.my_sets_view.open_detail(set_data)
-        # Refresh home data in background since it changed
-        self.home_view.refresh_data()
+    def handle_save_success(self, set_data, refresh):
+        self.sidebar.show()
+        self.update_sidebar_selection(self.btn_nav_sets)
+        if refresh.sets is not None:
+            self.my_sets_view.update_set_list(refresh.sets, refresh.started_at)
+            self.home_view.update_set_list(refresh.sets, refresh.started_at, recent_sets=refresh.recent_sets)
+        if refresh.cards is not None:
+            self.my_sets_view.open_detail(set_data, cards=refresh.cards)
+        else:
+            self.my_sets_view.stacked_widget.setCurrentIndex(0)
+        self.stacked_widget.setCurrentWidget(self.my_sets_view)
+        if any(rows is None for rows in (refresh.cards, refresh.sets, refresh.recent_sets)):
+            QMessageBox.warning(
+                self, "Study Set Saved",
+                "The study set was saved, but some data could not be refreshed. Reopen My Sets to reload it.",
+            )
 
     def handle_edit_set(self, set_data):
         if self.check_navigation_lock() or not self.create_set_view.load_set_data(set_data):
@@ -541,13 +569,15 @@ class MainWindow(QMainWindow):
 
     def background_tasks_running(self):
         return (self.import_worker is not None or self.tts.worker is not None
-                or self.my_sets_view.word_search_worker is not None)
+                or self.my_sets_view.word_search_worker is not None
+                or self.create_set_view.is_busy)
 
     def closeEvent(self, event):
         if not self.closing:
             self.closing = True
             self.my_sets_view.cancel_word_search()
             self.tts.stop_for_close()
+            self.create_set_view.stop_for_close()
             if self.import_worker is not None:
                 self.import_worker.stop_for_close()
         if self.background_tasks_running():
@@ -575,7 +605,7 @@ class MainWindow(QMainWindow):
 
     def check_navigation_lock(self):
         """Returns True if navigation is locked (e.g. AI is working)."""
-        if self.create_set_view.is_saving:
+        if self.create_set_view.is_busy:
             return True
         if self.create_set_view.is_autofilling or self.settings_view.is_busy:
             QMessageBox.warning(self, "Navigation Disabled", 

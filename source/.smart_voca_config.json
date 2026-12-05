@@ -1,1 +1,18 @@
-{"remembered_email": "husti519@naver.com", "env_var_name": "GOOGLE_API_KEY", "app_mode": "personal", "supabase_url": "https://votddqpwinkfksslsiqq.supabase.co", "supabase_key": "sb_publishable_hXvPvWs2wRHq3v6dlKAhZw_4szugqP2", "detail_sort_index": 0, "mysets_sort_index": 2, "shortcuts": {"tts": 84, "star": 83, "prev": 16777234, "next": 16777236, "flip": 16777237}, "model_name": "gemini-3.5-flash-lite", "prompt_filepath": "gemini_prompt.txt"}
+{
+    "remembered_email": "husti519@naver.com",
+    "env_var_name": "GOOGLE_API_KEY",
+    "app_mode": "personal",
+    "supabase_url": "https://votddqpwinkfksslsiqq.supabase.co",
+    "supabase_key": "sb_publishable_hXvPvWs2wRHq3v6dlKAhZw_4szugqP2",
+    "detail_sort_index": 0,
+    "mysets_sort_index": 2,
+    "shortcuts": {
+        "tts": 84,
+        "star": 83,
+        "prev": 16777234,
+        "next": 16777236,
+        "flip": 16777237
+    },
+    "model_name": "gemini-3.5-flash-lite",
+    "prompt_filepath": "gemini_prompt.txt"
+}

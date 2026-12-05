@@ -5,8 +5,8 @@ SmartVoca_log/
 source/tts/
 
 # 파이썬 캐시
-source/__pycache__/
-source/*.pyc
+__pycache__/
+*.pyc
 
 # 가상 환경
 source/.venv/
@@ -17,6 +17,7 @@ source/.vscode
 # AI 에이전트 관련
 source/.agents
 source/SESSION_NOTES.md
+agents.md
 
 # 환경설정 파일
 source/.smart_voca_config.json
@@ -24,3 +25,19 @@ source/.smart_voca_config.json
 #pyinstaller 생성 폴더
 dist/
 build/
+
+# Supabase CLI 로컬 파일
+/supabase/.branches/
+/supabase/.temp/
+/supabase/.env
+
+# Android 로컬 설정, 캐시, 패키지 및 서명 파일
+/android/.gradle/
+/android/.idea/
+/android/.kotlin/
+/android/local.properties
+/android/**/*.apk
+/android/**/*.aab
+/android/**/*.jks
+/android/**/*.keystore
+/android/**/*.p12

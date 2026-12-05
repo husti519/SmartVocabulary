@@ -986,7 +986,7 @@ class SetDetailView(QWidget):
         for row in self.all_rows:
             row.setVisible(query in row.word.lower() or query in row.definition.lower())
 
-    def load_set(self, set_data, target_word=None):
+    def load_set(self, set_data, target_word=None, *, cards=None):
         self.tts.stop()
         self.exit_selection_mode()
         self.set_data = set_data
@@ -998,7 +998,7 @@ class SetDetailView(QWidget):
         self.sort_box.setCurrentIndex(saved_sort)
         self.sort_box.blockSignals(False)
         
-        self.all_cards_original = self.db.get_cards(set_data['id'])
+        self.all_cards_original = self.db.get_cards(set_data['id']) if cards is None else cards
         self.all_cards_raw = list(self.all_cards_original)
         self.count_label.setText(f"Terms in this set ({len(self.all_cards_raw)})")
         
@@ -1620,9 +1620,9 @@ class MySetsView(QWidget):
             self.db.create_card_set(title.strip(), "Created from UI")
             self.refresh_sets()
 
-    def open_detail(self, set_data, target_word=None):
+    def open_detail(self, set_data, target_word=None, *, cards=None):
         self.cancel_word_search()
-        self.detail_view.load_set(set_data, target_word)
+        self.detail_view.load_set(set_data, target_word, cards=cards)
         self.stacked_widget.setCurrentIndex(1)
 
     def clear_search(self):

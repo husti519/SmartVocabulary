@@ -177,11 +177,13 @@ class HomeView(QWidget):
         started_at = monotonic()
         self.update_set_list(self.db.get_card_sets(), started_at)
 
-    def update_set_list(self, sets, started_at):
+    def update_set_list(self, sets, started_at, *, recent_sets=None):
         if started_at < self.sets_refresh_time:
             return
         self.sets_refresh_time = started_at
         self._all_sets_data = sets
+        if recent_sets is not None:
+            self._recent_data = recent_sets
         self.rebuild_sections()
 
     def rebuild_sections(self):

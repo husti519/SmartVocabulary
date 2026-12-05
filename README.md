@@ -7,6 +7,7 @@
 - [패키징 가이드](#smart-vocabulary-패키징-가이드-pyinstaller)
 - [보안 및 주의사항](#주의사항)
 - [자신만의 Supabase 구축하기](#자신만의-supabase-구축하기)
+- [모바일 Auto-fill Edge Function 배포](#모바일-auto-fill-edge-function-배포)
 ```
 
 # 개요 (Overview)
@@ -76,7 +77,7 @@ docs 폴더에서 이 포트폴리오의 상세 설명서와 PRD를 확인하실
 
 # 주의사항
 
-Smart Vocabulary에서 영단어를 입력하면 단어 뜻, 예문, 발음기호 등을 자동으로 생성해주는 Auto-fill 기능을 사용하려면 Google AI Studio에서 발급받은 API Key가 필요합니다. 환경설정 화면에서 API KEY를 입력하는 방법을 선택할 수 있습니다.
+Windows용 Smart Vocabulary에서 영단어를 입력하면 단어 뜻, 예문, 발음기호 등을 자동으로 생성해주는 Auto-fill 기능을 사용하려면 Google AI Studio에서 발급받은 API Key가 필요합니다. 환경설정 화면에서 API KEY를 입력하는 방법을 선택할 수 있습니다.
 
 1. 개인용 컴퓨터에서 실행할 경우 환경변수에서 읽어옵니다.  
 2. 공용 컴퓨터에서 실행할 경우 사용자에게 1회용으로 API KEY를 입력받습니다.  
@@ -140,3 +141,31 @@ python -m piptools compile --strip-extras --no-emit-index-url requirements.in
 # 자신만의 Supabase 구축하기
 
 자신만의 supabase 저장소를 구축하려면 docs 폴더에서 "나만의 Supabase 저장소 생성" 문서를 참조하세요.  
+
+# 모바일 Auto-fill Edge Function 배포
+
+저장소 루트의 PowerShell에서 Supabase CLI 3으로 로그인합니다.
+
+```powershell
+npx.cmd supabase@3 login
+```
+
+Supabase 인증 코드를 입력해 로그인을 마치면 기존 SmartVocabulary 프로젝트에 함수를 배포합니다. 다른 Supabase 프로젝트를 사용하는 경우 `--remote`에 해당 프로젝트 ID를 지정합니다.
+
+```powershell
+npx.cmd supabase@3 functions deploy vocabulary-autofill --remote=votddqpwinkfksslsiqq --use-api
+```
+
+배포 확인 메시지에 표시된 프로젝트 ID를 확인하고 `y`를 입력합니다. 배포한 함수는 대시보드의 **Edge Functions**에서 확인할 수 있습니다.
+
+함수는 Supabase 로그인 세션을 검증하고, Android가 해당 요청에 보낸 사용자의 Gemini 키로 뜻을 생성합니다. 함수 코드는 키를 저장하거나 로그에 남기지 않습니다. 기존 데이터베이스와 이메일 인증 설정을 사용하며 Gemini 공용 비밀값이나 SQL 마이그레이션이 필요 없습니다.
+
+배포 후 Android에서 **내 단어장 → Gemini 키 설정**에서 본인 키를 등록합니다. 새 단어장이나 단어장 편집 화면에서 영어 단어를 입력하고 **Auto-fill**을 누른 다음 뜻을 확인하고 **저장**합니다.
+
+회원가입과 비밀번호 재설정은 Windows 앱과 같은 Supabase 이메일 인증 코드를 사용합니다. 새 프로젝트에 연결하는 경우에는 가입 확인·비밀번호 복구 이메일 템플릿에 인증 코드 `{{ .Token }}`이 포함되어 있어야 합니다.
+
+함수 테스트는 Node.js 24에서 다음 명령으로 실행합니다.
+
+```powershell
+node --test supabase/functions/vocabulary-autofill/handler.test.mjs
+```

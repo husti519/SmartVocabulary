@@ -1,3 +1,6 @@
+from dataclasses import dataclass
+from threading import Event
+from time import monotonic
 from uuid import uuid4
 
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QMessageBox,
@@ -12,23 +15,97 @@ from ..utils.set_edit_merge import MergeCancelled, merge_editor_draft
 from .components.focus_button import FocusButton
 from .components.loading_dialog import LoadingDialog
 
+@dataclass
+class SavedSetRefresh:
+    started_at: float
+    cards: list | None
+    sets: list | None
+    recent_sets: list | None
+
+
+@dataclass
+class LatestSetRead:
+    snapshot: dict | None = None
+    sets_snapshot: tuple | None = None
+    error: str | None = None
+
+
+class LatestSetWorker(QThread):
+    def __init__(self, db, set_id, *, returning, parent=None):
+        super().__init__(parent)
+        self.db = db
+        self.set_id = set_id
+        self.returning = returning
+        self.result = LatestSetRead()
+        self.closing = Event()
+
+    def run(self):
+        if self.closing.is_set():
+            return
+        try:
+            self.result.snapshot = self.db.get_card_set_for_edit(self.set_id)
+        except LookupError:
+            self.result.error = "This study set is no longer available."
+        except Exception as exc:
+            self.result.error = str(exc)
+        if self.returning and not self.closing.is_set():
+            started_at = monotonic()
+            try:
+                self.result.sets_snapshot = self.db.get_card_sets(), started_at
+            except Exception as exc:
+                log_exception("LatestSetWorker", "Could not refresh My Sets", exc)
+
+    def stop_for_close(self):
+        self.closing.set()
+
+
 class SaveSetWorker(QThread):
-    saved = Signal(dict)
-    conflict = Signal()
-    error = Signal(str)
+    committed = Signal()
 
     def __init__(self, db, save_args, parent=None):
         super().__init__(parent)
         self.db = db
         self.save_args = save_args
+        self.saved_set = None
+        self.refresh = None
+        self.conflict = False
+        self.error = None
+        self.closing = Event()
 
     def run(self):
         try:
-            self.saved.emit(self.db.save_card_set(**self.save_args))
+            saved_set = self.db.save_card_set(**self.save_args)
+            if not isinstance(saved_set, dict) or not saved_set.get("id"):
+                raise ValueError("Supabase did not return the saved study set.")
         except EditConflictError:
-            self.conflict.emit()
+            self.conflict = True
+            return
         except Exception as e:
-            self.error.emit(str(e))
+            self.error = str(e)
+            return
+
+        self.saved_set = saved_set
+        if self.closing.is_set():
+            return
+        self.committed.emit()
+        self.refresh = SavedSetRefresh(
+            started_at=monotonic(),
+            cards=self.read_after_save(lambda: self.db.get_cards(saved_set["id"]), "load saved cards"),
+            sets=self.read_after_save(self.db.get_card_sets, "refresh My Sets"),
+            recent_sets=self.read_after_save(lambda: self.db.get_recent_card_sets(limit=10), "refresh recent sets"),
+        )
+
+    def read_after_save(self, fetch, description):
+        if self.closing.is_set():
+            return None
+        try:
+            return fetch()
+        except Exception as exc:
+            log_exception("SaveSetWorker", f"Could not {description} after saving", exc)
+            return None
+
+    def stop_for_close(self):
+        self.closing.set()
 
 # CardInputRow에서 사용하는 텍스트 입력창. Tab 키 입력시 다음 컨트롤로 포커싱을 옮기기 위함.
 class SmartTextEdit(QTextEdit):
@@ -217,7 +294,9 @@ class CardInputRow(QFrame):
 
 class CreateSetView(QWidget):
     cancel_requested = Signal()
-    save_success = Signal(dict)
+    back_snapshot_ready = Signal(object)
+    save_success = Signal(dict, object)
+    request_idle = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -226,6 +305,8 @@ class CreateSetView(QWidget):
         self.edit_set_id = None
         self.edit_snapshot = None
         self.is_saving = False
+        self.save_worker = None
+        self.latest_set_worker = None
         self.has_conflict = False
         self.is_autofilling = False
         self.search_matches = []
@@ -234,6 +315,15 @@ class CreateSetView(QWidget):
         self.is_search_navigation_active = False
         self.current_search_field = None
         self.setup_ui()
+
+    @property
+    def is_busy(self):
+        return self.is_saving or self.latest_set_worker is not None
+
+    def stop_for_close(self):
+        for worker in (self.save_worker, self.latest_set_worker):
+            if worker is not None:
+                worker.stop_for_close()
 
     def setup_ui(self):
         self.main_layout = QVBoxLayout(self)
@@ -267,21 +357,20 @@ class CreateSetView(QWidget):
         header_layout.addStretch()
 
         self.btn_save = QPushButton("Save")
-        self.btn_save.setFixedSize(120, 50)
-        self.btn_save.setStyleSheet("QPushButton { background-color: #3498db; color: white; border-radius: 8px; font-size: 16px; font-weight: 800; } QPushButton:hover { background-color: #2980b9; }")
+        self.btn_save.setMinimumWidth(120)
+        self.btn_save.setFixedHeight(50)
+        self.btn_save.setStyleSheet("""
+            QPushButton { background-color: #3498db; color: white; border-radius: 8px; padding: 0 16px; font-size: 16px; font-weight: 800; }
+            QPushButton:hover { background-color: #2980b9; }
+            QPushButton:disabled { background-color: #e6e8eb; color: #586380; }
+        """)
         self.btn_save.clicked.connect(self.save_set)
         header_layout.addWidget(self.btn_save)
         self.main_layout.addWidget(header_widget)
 
-        self.conflict_banner = QWidget()
-        conflict_layout = QHBoxLayout(self.conflict_banner)
-        conflict_layout.setContentsMargins(0, 0, 0, 0)
-        conflict_message = QLabel("This study set changed in another session. Your draft is still here.")
-        conflict_message.setWordWrap(True)
-        conflict_layout.addWidget(conflict_message, 1)
-        self.btn_review_latest = QPushButton("Review latest version")
-        self.btn_review_latest.clicked.connect(self.review_latest_version)
-        conflict_layout.addWidget(self.btn_review_latest)
+        self.conflict_banner = QLabel()
+        self.conflict_banner.setWordWrap(True)
+        self.conflict_banner.setStyleSheet("QLabel { background: #fff0d4; color: #633900; padding: 10px; border-radius: 6px; }")
         self.main_layout.addWidget(self.conflict_banner)
         self.conflict_banner.hide()
 
@@ -698,16 +787,49 @@ class CreateSetView(QWidget):
 
     def set_conflict(self, has_conflict):
         self.has_conflict = has_conflict
+        if has_conflict:
+            self.conflict_banner.setText(
+                "Another device saved this study set first. Your draft is still here."
+            )
         self.conflict_banner.setVisible(has_conflict)
-        self.btn_save.setEnabled(not has_conflict and not self.is_saving)
+        self.btn_save.setText("Review latest version" if has_conflict else "Save")
+        self.btn_save.setEnabled(not self.is_busy)
 
     def review_latest_version(self):
         if self.is_autofilling:
             QMessageBox.warning(self, "Auto-fill in Progress", "Wait for auto-fill to finish before reviewing.")
             return
+        self.start_latest_set_read(returning=False)
 
+    def start_latest_set_read(self, *, returning):
+        if self.is_busy or self.edit_set_id is None:
+            return
+        self.latest_set_worker = LatestSetWorker(self.db, self.edit_set_id, returning=returning, parent=self)
+        self.latest_set_worker.finished.connect(self.on_latest_set_finished)
+        self.btn_save.setEnabled(False)
+        self.loading_dialog = LoadingDialog("Loading latest study set", self, dismissible=False)
+        self.loading_dialog.show()
+        self.latest_set_worker.start()
+
+    def on_latest_set_finished(self):
+        worker = self.latest_set_worker
+        self.latest_set_worker = None
+        worker.deleteLater()
+        self.finish_request()
+        if not worker.closing.is_set():
+            result = worker.result
+            if worker.returning:
+                self.back_snapshot_ready.emit(result)
+            elif result.snapshot is None:
+                QMessageBox.critical(
+                    self, "Load Latest Version Error", result.error or "This study set is no longer available."
+                )
+            else:
+                self.apply_latest_version(result.snapshot)
+        self.request_idle.emit()
+
+    def apply_latest_version(self, latest):
         try:
-            latest = self.db.get_card_set_for_edit(self.edit_set_id)
             draft = {
                 "set": {"title": self.title_input.text(), "description": self.desc_input.text()},
                 "cards": [row.get_draft() for row in self.rows],
@@ -722,6 +844,8 @@ class CreateSetView(QWidget):
         self.edit_snapshot = latest
         self.show_draft(merged["set"], merged["cards"])
         self.set_conflict(False)
+        self.conflict_banner.setText("Latest version merged. Review your draft, then click Save.")
+        self.conflict_banner.show()
 
     def choose_conflict_value(self, label, draft, latest):
         dialog = QDialog(self)
@@ -760,14 +884,26 @@ class CreateSetView(QWidget):
         return draft if choice == 1 else latest
 
     def on_cancel_requested(self):
+        if self.is_busy:
+            return
         if self.is_autofilling:
             QMessageBox.warning(self, "Action Disabled", "Please wait for the current auto-fill task to complete.")
             return
-        
+        if self.has_conflict and QMessageBox.question(
+            self,
+            "Discard Unsaved Draft?",
+            "Discard your unsaved draft and return to the study set?",
+            QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Cancel,
+        ) != QMessageBox.Discard:
+            return
         self.cancel_requested.emit()
 
     def save_set(self):
-        if self.is_saving or self.has_conflict:
+        if self.is_busy:
+            return
+        if self.has_conflict:
+            self.review_latest_version()
             return
         if self.is_autofilling:
             QMessageBox.warning(self, "Saving Disabled", "Please wait for the current auto-fill task to complete before Saving.")
@@ -814,27 +950,31 @@ class CreateSetView(QWidget):
         self.loading_dialog.show()
 
         self.save_worker = SaveSetWorker(self.db, save_args, self)
-        self.save_worker.saved.connect(self.on_save_finished)
-        self.save_worker.conflict.connect(self.on_save_conflict)
-        self.save_worker.error.connect(self.on_save_error)
-        self.save_worker.finished.connect(self.save_worker.deleteLater)
+        self.save_worker.committed.connect(self.on_save_committed)
+        self.save_worker.finished.connect(self.on_save_worker_finished)
         self.save_worker.start()
 
-    def on_save_finished(self, set_data):
-        self.finish_saving()
-        self.save_success.emit(set_data)
+    def on_save_committed(self):
+        self.loading_dialog.label.setText("Saved. Loading study set…")
 
-    def on_save_conflict(self):
-        self.finish_saving()
-        self.set_conflict(True)
+    def on_save_worker_finished(self):
+        worker = self.save_worker
+        self.save_worker = None
+        worker.deleteLater()
+        self.finish_request()
+        if not worker.closing.is_set():
+            if worker.conflict:
+                self.set_conflict(True)
+                self.btn_save.setFocus()
+            elif worker.error is not None:
+                log_exception("CreateSetView.save_set", "Could not confirm the save", Exception(worker.error))
+                QMessageBox.critical(self, "Save Error", f"Could not confirm the save:\n{worker.error}")
+            else:
+                self.save_success.emit(worker.saved_set, worker.refresh)
+        self.request_idle.emit()
 
-    def on_save_error(self, err_msg):
-        self.finish_saving()
-        log_exception("CreateSetView.save_set", "Save failed", Exception(err_msg))
-        QMessageBox.critical(self, "Save Error", f"Failed to save study set: {err_msg}")
-
-    def finish_saving(self):
+    def finish_request(self):
         self.loading_dialog.accept()
         self.loading_dialog.deleteLater()
         self.is_saving = False
-        self.btn_save.setEnabled(not self.has_conflict)
+        self.btn_save.setEnabled(not self.is_busy)
