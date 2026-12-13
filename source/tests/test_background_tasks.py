@@ -259,7 +259,8 @@ class BackgroundTaskTests(unittest.TestCase):
             return run() if query == "old" else [{"word": query}]
 
         view.db = SimpleNamespace(search_words=search)
-        view.search_mode.setCurrentIndex(1)
+        self.assertEqual(view.search_mode.currentText(), "Search Words")
+        self.assertEqual(view.search_input.placeholderText(), "Search for specific words...")
         for query in ("old", "replaced", "current"):
             view.search_input.setText(query)
             view.perform_search()
@@ -272,6 +273,13 @@ class BackgroundTaskTests(unittest.TestCase):
         self.assertIsInstance(result, WordSearchResultWidget)
         self.assertEqual(result.word, "current")
         self.assertEqual(calls, ["old", "current"])
+
+        view.search_mode.setCurrentIndex(0)
+        self.assertEqual(view.search_mode.currentText(), "Search Sets")
+        view.btn_clear_search.click()
+        self.assertEqual(view.search_mode.currentText(), "Search Words")
+        self.assertEqual(view.search_input.text(), "")
+        self.assertIs(view.content_stack.currentWidget(), view.grid_scroll)
 
     def test_leaving_study_caches_audio_without_late_playback(self):
         view = self.window.study_view

@@ -28,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -126,6 +127,14 @@ internal fun StudyScreen(state: LibraryState, viewModel: LibraryViewModel, modif
 private fun StudyCard(card: VocabularyCard, showingDefinition: Boolean, onFlip: () -> Unit) {
     val text = if (showingDefinition) card.definition else card.word
     val emptyText = if (showingDefinition) R.string.empty_definition else R.string.untitled_card
+    val textSpacing = 12.dp
+    val contentModifier = if (showingDefinition) {
+        // Keep the definition and its hint at their original positions.
+        val labelHeight = with(LocalDensity.current) { MaterialTheme.typography.labelLarge.lineHeight.toDp() }
+        Modifier.fillMaxWidth().padding(top = labelHeight + textSpacing)
+    } else {
+        Modifier.padding(top = 64.dp)
+    }
     Card(
         onClick = onFlip,
         modifier = Modifier.fillMaxWidth(),
@@ -134,19 +143,16 @@ private fun StudyCard(card: VocabularyCard, showingDefinition: Boolean, onFlip: 
         Column(
             modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp).padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+            verticalArrangement = Arrangement.spacedBy(textSpacing, Alignment.CenterVertically),
         ) {
             Text(
-                stringResource(if (showingDefinition) R.string.card_definition else R.string.card_word),
-                style = MaterialTheme.typography.labelLarge,
-            )
-            Text(
                 text = text?.takeIf { it.isNotBlank() } ?: stringResource(emptyText),
-                modifier = if (showingDefinition) Modifier.fillMaxWidth() else Modifier,
+                modifier = contentModifier,
                 style = if (showingDefinition) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.headlineMedium,
             )
             Text(
                 stringResource(if (showingDefinition) R.string.show_word else R.string.show_definition),
+                modifier = if (showingDefinition) Modifier else Modifier.padding(top = 24.dp),
                 style = MaterialTheme.typography.labelMedium,
             )
         }

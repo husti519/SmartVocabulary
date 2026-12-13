@@ -1013,6 +1013,8 @@ class SetDetailView(QWidget):
         super().hideEvent(event)
 
 class MySetsView(QWidget):
+    _DEFAULT_SEARCH_MODE = 1  # Search Words
+
     study_requested = Signal(dict)
     edit_requested = Signal(dict)
     delete_requested = Signal(dict)
@@ -1121,11 +1123,9 @@ class MySetsView(QWidget):
             }
         """)
 
-        self.search_mode.currentIndexChanged.connect(self.on_search_mode_changed)
         search_row.addWidget(self.search_mode)
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search your study sets...")
         self.search_input.setFixedHeight(40)
         self.search_input.setStyleSheet("""
             QLineEdit {
@@ -1220,6 +1220,8 @@ class MySetsView(QWidget):
 
         self.stacked_widget.addWidget(self.list_view)
         self.stacked_widget.addWidget(self.detail_view)
+        self.search_mode.currentIndexChanged.connect(self.on_search_mode_changed)
+        self.search_mode.setCurrentIndex(self._DEFAULT_SEARCH_MODE)
 
     def hideEvent(self, event):
         self.cancel_word_search()
@@ -1629,7 +1631,7 @@ class MySetsView(QWidget):
         """Clears the search input and resets the view to show all sets."""
         self.cancel_word_search()
         self.search_input.clear()
-        self.search_mode.setCurrentIndex(0)
+        self.search_mode.setCurrentIndex(self._DEFAULT_SEARCH_MODE)
         self.content_stack.setCurrentIndex(0)
         self.update_grid_display()
 
